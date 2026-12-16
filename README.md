@@ -4,6 +4,13 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
 
 - **Overview**: the company's stage, what waits for you (gates, video approvals, proposals), pull requests to merge, and conversations with the team.
 - **Organisation**: every department and agent. Switch them on or off (silenced agents can't run), edit roles, move or remove staff, and add agents or departments. All changes are saved together as one commit.
+- **Workflows**: how the company works.
+  - An architecture view: you, GitHub and the team, with live numbers.
+  - Every workflow as swimlanes: who does each step, when, and what it hands on.
+  - A "who works with whom" view for each agent.
+  - Editing: add, remove, reorder or reassign steps, set conditions and retry loops, or create a new workflow (blank or copied) and run it.
+  - Rules that protect the company (gates, tests before code, separation of duties, at most 3 rounds) come from Factory's
+    `company/workflow-rules.json` and are checked before saving.
 - **Projects**: products grouped by type, read from every working branch so you also see products still in progress, plus videos. You can create a new product or video from the company templates.
 - **Team**: send a command to the Chief of Staff and answer its questions in a thread.
 
@@ -51,6 +58,8 @@ repositories get 2,000 free minutes a month on GitHub Free. The app itself is ho
 | Action in the app | What happens in Factory |
 |---|---|
 | Save the organisation | one commit to `main`: `company/org.json` plus new or removed `.claude/agents/<id>.md` (refused if someone changed org.json in the meantime) |
+| Save workflows | one commit to `main`: `company/workflows.json` (refused if it breaks a rule or changed in the meantime); Factory's `factory-refresh` then redraws `docs/workflows.md` |
+| Remove an agent | refused while a workflow still uses it |
 | Silence an agent or department | `"active": false` in org.json; Factory's `guard-agents.py` hook then blocks it |
 | Accept, park or reject a proposal | rewrites its `Status` and `Decision` lines in `company/proposals.md` |
 | New product or video | renders `templates/app` or `templates/video` into `apps/<slug>` or `studio/<slug>` on `main`, and can start discovery |
@@ -70,7 +79,8 @@ node --test tests/*.test.js                # unit tests (set FACTORY_DIR=../fact
 FACTORY_DIR=../factory node tests/e2e.mjs  # browser test against a fake GitHub API (needs Playwright)
 ```
 
-- `js/model.js`: parsing and rules, with no network and no DOM. It mirrors `scripts/company-dashboard.py` in Factory.
+- `js/model.js`: parsing and rules, with no network and no DOM. It mirrors `scripts/company-dashboard.py` and
+  `scripts/workflows.py` (`validate`) in Factory, so keep them in step.
 - `js/github.js`: a small client for the GitHub REST API.
 - `js/app.js`: the views.
 - `sw.js`: caches only the app's own files.

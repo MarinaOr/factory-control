@@ -2,7 +2,8 @@ import { GitHub, GitHubError } from './github.js';
 import {
   PRODUCT_PHASES, VIDEO_STAGES, PRODUCT_TYPES, AGENT_TOOLS, COMMANDS, SLUG_RE, RING_BY_STAGE,
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
-  waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known
+  waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known,
+  KIND_LABELS, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf
 } from './model.js';
 
 // ---------- small helpers ----------
@@ -63,7 +64,8 @@ async function pool(items, n, fn) {
 // ---------- state ----------
 const state = {
   cfg: loadCfg(), gh: null, data: null, loading: null,
-  org: null, orgDirty: false, newFiles: {}, typeFilter: 'all'
+  org: null, orgDirty: false, newFiles: {}, typeFilter: 'all',
+  wf: null, wfDirty: false, wfSel: 'product', wfEdit: false, wfAgent: 'developer', wfErrors: []
 };
 
 function loadCfg() { try { return JSON.parse(localStorage.getItem(CFG_KEY)) || {}; } catch { return {}; } }
@@ -77,12 +79,15 @@ async function load() {
   const gh = state.gh; if (!gh) return null;
   const sync = $('sync');
   sync.textContent = 'Reading the organisation…';
-  const [orgFile, proposalsFile, branches, pulls, commands] = await Promise.all([
+  const optional = p => gh.file(p).catch(e => (e.status === 404 ? { text: '', sha: null } : Promise.reject(e)));
+  const [orgFile, proposalsFile, branches, pulls, commands, wfFile, rulesFile] = await Promise.all([
     gh.file('company/org.json'),
     gh.file('company/proposals.md').catch(e => (e.status === 404 ? { text: '', sha: null } : Promise.reject(e))),
     gh.branches(),
     gh.pulls().catch(() => []),
-    gh.issues(COMMAND_LABEL).catch(() => [])
+    gh.issues(COMMAND_LABEL).catch(() => []),
+    optional('company/workflows.json'),
+    optional('company/workflow-rules.json')
   ]);
   const scan = branches.filter(b => BRANCH_RE.test(b.name)).slice(0, 40);
   sync.textContent = `Scanning ${scan.length} branches…`;
@@ -124,7 +129,8 @@ async function load() {
   const data = {
     org: JSON.parse(orgFile.text), orgSha: orgFile.sha, proposalsText: proposalsFile.text, proposalsSha: proposalsFile.sha,
     proposals, products: productList.sort((a, b) => a.name.localeCompare(b.name)), videos: videoList,
-    pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date()
+    pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date(),
+    workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null
   };
   data.stage = companyStage(data.products);
   data.waiting = waitingItems(data.products, data.videos, proposals);
@@ -134,11 +140,12 @@ async function load() {
 
 async function refresh(force = false) {
   if (!state.gh) { route(); return; }
-  if (state.orgDirty && !force && !window.confirm('You have unsaved organisation changes. Refresh and lose them?')) return;
+  if ((state.orgDirty || state.wfDirty) && !force && !window.confirm('You have unsaved changes. Refresh and lose them?')) return;
   state.loading = load();
   try {
     state.data = await state.loading;
     state.org = clone(state.data.org); state.orgDirty = false; state.newFiles = {};
+    state.wf = state.data.workflows && clone(state.data.workflows); state.wfDirty = false; state.wfErrors = [];
   } catch (e) { $('sync').textContent = 'Not connected'; toast(errText(e), true); state.data = null; }
   state.loading = null;
   route();
@@ -301,6 +308,10 @@ function toggle(checked, label, onChange, disabled = false, disabledText = '') {
 
 async function saveOrg(button) {
   const ok = await busy(button, async () => {
+    if (state.data.workflows && state.data.rules) {
+      const lost = validateWorkflows(state.data.workflows, state.data.rules, state.org).filter(e => e.includes('is not an agent'));
+      if (lost.length) throw new Error(`Take these agents out of the workflows first (Workflows tab): ${lost.join(' ')}`);
+    }
     const current = await state.gh.file('company/org.json');
     if (current.sha !== state.data.orgSha) throw new Error('Someone changed the organisation on GitHub since you loaded it. Refresh, then redo your changes.');
     const files = { 'company/org.json': JSON.stringify(state.org, null, 2) + '\n', ...state.newFiles };
@@ -542,24 +553,27 @@ function viewTeam() {
   const product = el('select', { id: 't-product' }, d.products.map(p => el('option', { value: p.slug }, p.name)));
   const video = el('select', { id: 't-video' }, d.videos.map(v => el('option', { value: v.slug }, v.title)));
   const gate = el('select', { id: 't-gate' }, ['G1', 'G2', 'G3', 'G4', 'G5'].map(g => el('option', {}, g)));
+  const workflow = el('select', { id: 't-workflow' }, (d.workflows?.workflows || []).map(w => el('option', { value: w.id }, w.name)));
+  const wLabel = el('label', {}, 'Workflow', workflow);
   const text = el('textarea', { id: 't-text', style: 'min-height:150px' });
   const pLabel = el('label', {}, 'Product', product), vLabel = el('label', {}, 'Video', video), gLabel = el('label', {}, 'Gate', gate);
   const sync = () => {
     const c = COMMANDS.find(x => x.id === cmd.value);
     pLabel.hidden = !c.needs.includes('product'); vLabel.hidden = !c.needs.includes('video'); gLabel.hidden = !c.needs.includes('gate');
-    text.value = c.text({ product: product.value, video: video.value, gate: gate.value });
+    wLabel.hidden = !c.needs.includes('workflow');
+    text.value = c.text({ product: product.value, video: video.value, gate: gate.value, workflow: workflow.value });
     text.placeholder = 'Write your instruction to the Chief of Staff';
   };
-  [cmd, product, video, gate].forEach(x => x.addEventListener('change', sync));
+  [cmd, product, video, gate, workflow].forEach(x => x.addEventListener('change', sync));
   sync();
   return el('div', {},
     el('h1', {}, 'Team'),
     el('p', { class: 'muted', style: 'margin:8px 0 20px;max-width:70ch' }, 'Send a command to the Chief of Staff. It runs on GitHub with your Claude subscription, works on its own branch, asks questions as replies and opens a pull request for you to merge.'),
-    el('div', { class: 'card' }, el('label', {}, 'Command', cmd), pLabel, vLabel, gLabel, el('label', {}, 'Instruction', text),
+    el('div', { class: 'card' }, el('label', {}, 'Command', cmd), pLabel, vLabel, gLabel, wLabel, el('label', {}, 'Instruction', text),
       el('div', { class: 'row end' }, el('button', { type: 'button', onclick: async e => {
         if (!text.value.trim()) { toast('Write an instruction first.', true); return; }
         const c = COMMANDS.find(x => x.id === cmd.value);
-        const title = c.id === 'free' ? text.value.trim().split('\n')[0].slice(0, 70) : `${c.label}${c.needs.includes('product') ? ` · ${product.value}` : ''}${c.needs.includes('video') ? ` · ${video.value}` : ''}`;
+        const title = c.id === 'free' ? text.value.trim().split('\n')[0].slice(0, 70) : `${c.label}${c.needs.includes('product') ? ` · ${product.value}` : ''}${c.needs.includes('video') ? ` · ${video.value}` : ''}${c.needs.includes('workflow') ? ` · ${workflow.value}` : ''}`;
         const issue = await sendCommand(`[factory] ${title}`, text.value.trim(), e.currentTarget);
         if (issue) location.hash = `#thread-${issue.number}`;
       } }, 'Send to the team'))),
@@ -654,6 +668,350 @@ function setupGuide() {
     el('p', { class: 'muted small' }, 'Commands use your Claude Pro usage limits and GitHub Actions minutes (2,000 a month free for private repositories).'));
 }
 
+// ---------- Workflows ----------
+const workflowById = id => state.wf?.workflows.find(w => w.id === id);
+const roleName = (who, agents) => (who === 'ceo' ? 'CEO' : who === 'chief' ? 'Chief of Staff' : agents[who]?.title || who);
+
+function selectWorkflow(id) {
+  state.wfSel = id; route();
+  requestAnimationFrame(() => document.getElementById('wf-panel')?.scrollIntoView({ block: 'start' }));
+}
+
+function wfChanged() {
+  state.wfDirty = true;
+  state.wfErrors = validateWorkflows(state.wf, state.data.rules, state.data.org);
+  route();
+}
+
+function viewWorkflows() {
+  const d = state.data; if (!d) return needsSetup();
+  if (!state.wf || !d.rules) {
+    return el('div', { class: 'stack' }, el('h1', {}, 'Workflows'),
+      el('p', { class: 'muted' }, 'This Factory has no company/workflows.json yet. Merge the pull request that adds workflows, then press Refresh.'));
+  }
+  const wfs = state.wf.workflows;
+  if (!wfs.some(w => w.id === state.wfSel)) state.wfSel = wfs[0]?.id;
+  const w = workflowById(state.wfSel);
+  return el('div', {},
+    el('div', { class: 'spread' }, el('h1', {}, 'Workflows'),
+      el('div', { class: 'row' },
+        state.wfEdit ? el('button', { class: 'ghost', type: 'button', onclick: newWorkflowDialog }, 'New workflow') : null,
+        el('button', { class: state.wfEdit ? '' : 'ghost', type: 'button', 'aria-pressed': String(state.wfEdit),
+          onclick: () => { state.wfEdit = !state.wfEdit; route(); } }, state.wfEdit ? 'Done editing' : 'Edit workflows'))),
+    el('p', { class: 'muted', style: 'margin:8px 0 0;max-width:72ch' }, 'Who does what, in which order and when. The Chief of Staff follows these workflows; you can change them here. Rules that protect the company (gates, tests before code, at most 3 rounds) are checked before you save.'),
+    el('section', { class: 'section' }, el('h2', {}, 'How the company works'), architecture(d)),
+    el('section', { class: 'section', id: 'wf-panel' }, el('h2', {}, 'Workflows'), workflowPicker(wfs), w ? workflowPanel(w) : null),
+    el('section', { class: 'section' }, el('h2', {}, 'Who works with whom'), whoWorksWithWhom()),
+    unsavedWorkflowsBar());
+}
+
+function architecture(d) {
+  const agents = Object.values(agentsOf(d.org)), active = agents.filter(a => a.active).length;
+  const depts = d.org.departments.filter(x => x.id !== 'executive');
+  const open = d.commands.filter(i => i.state === 'open').length;
+  const box = (title, sub, extra) => el('div', { class: 'abox' }, el('b', {}, title), el('span', { class: 'muted small' }, sub), extra || null);
+  const layer = (name, ...boxes) => el('div', { class: 'alayer' }, el('div', { class: 'aname' }, name), el('div', { class: 'aboxes' }, boxes));
+  const arrow = (...labels) => el('div', { class: 'aarrow' }, labels.map(l => el('span', {}, l)));
+  return el('div', { class: 'arch' },
+    layer('You',
+      box('Factory Control', 'this app, on your phone or computer'),
+      box('Claude Code', 'optional: a session on your computer')),
+    arrow('↓ commands', '↓ changes to the organisation and workflows', '↓ merges'),
+    layer('GitHub',
+      box('Commands', `${open} open · issues labelled factory-command`),
+      box('Company files', `org.json · workflows.json (${state.wf.workflows.length} workflows) · apps/ · studio/`),
+      box('Pull requests', `${d.pulls.length} open · the team’s work, waiting for you`)),
+    arrow('↓ GitHub Actions start the Chief of Staff on your Claude plan', '↑ work arrives as pull requests'),
+    layer('The team',
+      box('Chief of Staff', 'follows the workflows, delegates, runs the checks, asks you at gates'),
+      box(`${depts.length} departments`, `${active} of ${agents.length} agents active`,
+        el('div', { class: 'chips mini' }, depts.map(dep => el('span', { class: isDeptActive(dep) ? '' : 'off' },
+          `${dep.name} ${dep.members.filter(m => m.kind === 'agent').length}`)))),
+      box('Guard hooks', 'block silenced staff, test tampering and risky commands')));
+}
+
+function workflowPicker(wfs) {
+  const groups = state.data.rules.groups || Object.keys(GROUP_LABELS);
+  return el('div', { class: 'wpick' }, groups.filter(g => wfs.some(w => w.group === g)).map(g => el('div', { class: 'wgroup' },
+    el('span', { class: 'muted small' }, GROUP_LABELS[g] || g),
+    el('div', { class: 'chips' }, wfs.filter(w => w.group === g).map(w =>
+      el('button', { type: 'button', 'aria-pressed': String(w.id === state.wfSel), onclick: () => { state.wfSel = w.id; route(); } }, w.name))))));
+}
+
+function agentChip(a, agents) {
+  const info = agents[a];
+  return el('span', { class: `chip${info?.active === false ? ' off' : ''}`, title: info ? info.deptName : 'not in the organisation' },
+    info?.title || a, info?.active === false ? ' (silenced)' : '');
+}
+
+function laneChips(s, lane, agents) {
+  if (lane.id === 'ceo' && (s.kind === 'ceo' || s.kind === 'gate')) {
+    return [el('span', { class: `chip k-${s.kind}` }, s.kind === 'gate' ? `Approves ${s.gate}` : 'Decides or acts')];
+  }
+  if (lane.id === 'chief' && s.kind === 'chief') return [el('span', { class: 'chip k-chief' }, 'Runs checks')];
+  if (lane.id === 'chief' && s.kind === 'workflow') {
+    return [el('button', { type: 'button', class: 'chip k-workflow', onclick: () => selectWorkflow(s.workflow) }, `Runs ${workflowById(s.workflow)?.name || s.workflow} →`)];
+  }
+  return (s.agents || []).filter(a => agents[a]?.dept === lane.id).map(a => agentChip(a, agents));
+}
+
+function whoInline(s, agents) {
+  if (s.kind === 'agents') return (s.agents || []).map(a => agentChip(a, agents));
+  if (s.kind === 'workflow') return [el('button', { type: 'button', class: 'chip k-workflow', onclick: () => selectWorkflow(s.workflow) }, `Runs ${workflowById(s.workflow)?.name || s.workflow} →`)];
+  if (s.kind === 'chief') return [el('span', { class: 'chip k-chief' }, 'Chief of Staff')];
+  return [el('span', { class: `chip k-${s.kind}` }, s.kind === 'gate' ? `CEO approves ${s.gate}` : 'CEO')];
+}
+
+function workflowPanel(w) {
+  const org = state.data.org, agents = agentsOf(org), lanes = lanesFor(w, org), rules = state.data.rules, steps = w.steps || [];
+  const callers = callersOf(state.wf, w.id).map(id => workflowById(id)?.name || id);
+  return el('div', { class: 'card wpanel' },
+    el('div', { class: 'spread' }, el('h3', {}, w.name),
+      el('div', { class: 'row' },
+        state.wfEdit ? el('button', { class: 'ghost small', type: 'button', onclick: () => workflowSettingsDialog(w) }, 'Workflow settings') : null,
+        el('button', { class: 'small', type: 'button', onclick: () => runWorkflowDialog(w) }, 'Run…'))),
+    w.summary ? el('p', {}, w.summary) : null,
+    el('p', { class: 'muted small' }, el('b', {}, 'When: '), w.trigger || 'when you run it',
+      callers.length ? ` · Part of: ${callers.join(', ')}` : '', w.guide ? ` · How: ${w.guide}` : ''),
+    el('div', { class: 'legend small' }, Object.entries(KIND_LABELS).map(([k, l]) => el('span', { class: `chip k-${k}` }, l))),
+    steps.length ? el('div', { class: 'swim', style: `--lanes:${lanes.length}` },
+      el('div', { class: 'srow shead' }, el('div', {}, 'Step'), lanes.map(l => el('div', { class: l.active === false ? 'off' : '' }, l.name))),
+      steps.map((s, i) => stepRow(w, s, i, lanes, agents, rules))) : el('p', { class: 'muted' }, 'No steps yet.'),
+    state.wfEdit ? el('div', { class: 'row' }, el('button', { class: 'ghost small', type: 'button', onclick: () => stepDialog(w, null, steps.length) }, '+ Add a step at the end')) : null);
+}
+
+function stepRow(w, s, i, lanes, agents, rules) {
+  const req = requiredRule(rules, w.id, s.id), steps = w.steps;
+  const together = s.alongside_previous && i > 0;
+  const loopTo = s.loop && steps.find(x => x.id === s.loop.back_to);
+  const silenced = (s.agents || []).filter(a => agents[a]?.active === false);
+  const info = el('div', { class: 'sinfo' },
+    el('div', { class: 'sname' }, el('span', { class: `num k-${s.kind}` }, i + 1), el('b', {}, s.name),
+      req ? el('span', { class: 'lock', title: `Required: ${req.why}` }, 'required') : null,
+      s.parallel && (s.agents || []).length > 1 ? el('span', { class: 'lock' }, 'in parallel') : null),
+    together ? el('div', { class: 'small muted' }, '⇉ at the same time as the step above') : null,
+    s.when ? el('div', { class: 'small' }, el('i', {}, `Only if ${s.when}`)) : null,
+    s.does ? el('div', { class: 'small' }, s.does) : null,
+    s.run?.length ? el('div', { class: 'small muted' }, 'Runs ', s.run.flatMap((c, k) => (k ? [' · ', el('code', {}, c)] : [el('code', {}, c)]))) : null,
+    s.writes?.length ? el('div', { class: 'small muted' }, `Writes ${s.writes.join(', ')}`) : null,
+    loopTo ? el('div', { class: 'small loopnote' }, `↺ Back to “${loopTo.name}” if ${s.loop.when}${s.loop.max ? ` · at most ${s.loop.max} rounds` : ''}`) : null,
+    silenced.length ? el('div', { class: 'small warn' }, `Silenced: ${silenced.map(a => agents[a].title).join(', ')}. Skipped until you switch them on.`) : null,
+    el('div', { class: 'who-inline' }, whoInline(s, agents)),
+    state.wfEdit ? el('div', { class: 'row stools' },
+      el('button', { class: 'ghost small', type: 'button', onclick: () => stepDialog(w, i) }, 'Edit'),
+      el('button', { class: 'ghost small', type: 'button', 'aria-label': `Move ${s.name} up`, disabled: i === 0, onclick: () => { w.steps = moveItem(steps, i, -1); wfChanged(); } }, '↑'),
+      el('button', { class: 'ghost small', type: 'button', 'aria-label': `Move ${s.name} down`, disabled: i === steps.length - 1, onclick: () => { w.steps = moveItem(steps, i, 1); wfChanged(); } }, '↓'),
+      el('button', { class: 'ghost small', type: 'button', onclick: () => stepDialog(w, null, i + 1) }, '+ Step after'),
+      el('button', { class: 'ghost small', type: 'button', disabled: !!req, title: req ? `Required: ${req.why}` : null,
+        onclick: () => { if (window.confirm(`Delete the step “${s.name}”?`)) { w.steps = steps.filter((_, k) => k !== i); wfChanged(); } } }, 'Delete')) : null);
+  return el('div', { class: `srow k-${s.kind}${together ? ' together' : ''}` }, info, lanes.map(l => el('div', { class: 'cell' }, laneChips(s, l, agents))));
+}
+
+const csv = text => text.split(',').map(x => x.trim()).filter(Boolean);
+
+function stepDialog(w, index, insertAt) {
+  const rules = state.data.rules, org = state.data.org, editing = index !== null && index !== undefined;
+  const s = editing ? clone(w.steps[index]) : { kind: 'agents', agents: [] };
+  const req = editing ? requiredRule(rules, w.id, s.id) : null;
+  const f = {
+    name: el('input', { id: 'st-name', value: s.name || '', placeholder: 'e.g. Quick UX sketch' }),
+    kind: el('select', { id: 'st-kind', disabled: !!req }, Object.entries(rules.kinds).map(([k, text]) => el('option', { value: k, selected: s.kind === k }, `${KIND_LABELS[k] || k}: ${text}`))),
+    gate: el('input', { id: 'st-gate', value: s.gate || '', placeholder: 'e.g. G1, or Video', disabled: !!req?.gate }),
+    workflow: el('select', { id: 'st-workflow', disabled: !!req?.workflow_ref }, state.wf.workflows.filter(x => x.id !== w.id).map(x => el('option', { value: x.id, selected: s.workflow === x.id }, x.name))),
+    run: el('textarea', { id: 'st-run', placeholder: 'One command per line, e.g. scripts/gate.sh apps/<slug>' }),
+    does: el('textarea', { id: 'st-does', placeholder: 'What this step produces' }),
+    when: el('input', { id: 'st-when', value: s.when || '', placeholder: 'Leave empty if it always happens' }),
+    reads: el('input', { id: 'st-reads', value: (s.reads || []).join(', '), placeholder: 'e.g. docs/prd.md' }),
+    writes: el('input', { id: 'st-writes', value: (s.writes || []).join(', '), placeholder: 'e.g. docs/ux.md' })
+  };
+  f.run.value = (s.run || []).join('\n'); f.does.value = s.does || '';
+  const check = (id, on, text) => { const c = el('input', { type: 'checkbox', id }); c.checked = !!on; return [c, el('label', { class: 'check' }, c, text)]; };
+  const [parallel, parallelL] = check('st-parallel', s.parallel, 'The agents work at the same time');
+  const [alongside, alongsideL] = check('st-alongside', s.alongside_previous, 'Runs at the same time as the step before');
+  const [hasLoop, hasLoopL] = check('st-loop', s.loop, 'Repeat: go back to an earlier step when a condition holds');
+  const agentBoxes = [];
+  const agentsField = el('fieldset', { class: 'pick' }, el('legend', {}, 'Agents'),
+    org.departments.filter(d => d.members.some(m => m.kind === 'agent')).map(d => el('div', {},
+      el('div', { class: 'small muted' }, d.name),
+      el('div', { class: 'row' }, d.members.filter(m => m.kind === 'agent').map(m => {
+        const c = el('input', { type: 'checkbox', value: m.id, disabled: !!req?.agents?.includes(m.id) });
+        c.checked = (s.agents || []).includes(m.id); agentBoxes.push(c);
+        return el('label', { class: 'check' }, c, m.title, isMemberActive(d, m) ? '' : ' (silenced)');
+      })))));
+  const before = editing ? w.steps.slice(0, index) : w.steps.slice(0, insertAt);
+  const backTo = el('select', { id: 'st-back' }, before.map(x => el('option', { value: x.id, selected: s.loop?.back_to === x.id }, `Back to: ${x.name}`)),
+    el('option', { value: '__self', selected: editing && s.loop?.back_to === s.id }, 'Repeat this step'));
+  const loopWhen = el('input', { id: 'st-loop-when', value: s.loop?.when || '', placeholder: 'e.g. the review asks for changes' });
+  const loopMax = el('select', { id: 'st-loop-max' }, [['', 'No limit (repeat for each item)'], ['1', 'At most 1 round'], ['2', 'At most 2 rounds'], ['3', 'At most 3 rounds']]
+    .map(([v, t]) => el('option', { value: v, selected: String(s.loop?.max ?? '') === v }, t)));
+  const L = (label, field) => el('label', {}, label, field);
+  const sections = {
+    agents: el('div', { class: 'stack' }, agentsField, parallelL),
+    gate: L('Gate', f.gate), workflow: L('Workflow to run', f.workflow), chief: L('Commands the Chief of Staff runs', f.run)
+  };
+  const loopBox = el('div', { class: 'stack' }, backTo, L('When', loopWhen), loopMax);
+  const sync = () => {
+    for (const [k, node] of Object.entries(sections)) node.hidden = f.kind.value !== k;
+    loopBox.hidden = !hasLoop.checked;
+  };
+  f.kind.addEventListener('change', sync); hasLoop.addEventListener('change', sync); sync();
+  openDialog(close => [
+    el('h2', {}, editing ? `Edit “${s.name}”` : `Add a step to ${w.name}`),
+    req ? el('p', { class: 'small note' }, el('b', {}, 'Required step. '), req.why, ' You can rename it, describe it, add agents and set conditions, but not remove it or change what kind of step it is.') : null,
+    L('Name', f.name), L('Kind', f.kind), ...Object.values(sections),
+    L('What it does', f.does), L('Only if (condition)', f.when), alongsideL,
+    L('Reads (comma-separated paths)', f.reads), L('Writes (comma-separated paths)', f.writes),
+    hasLoopL, loopBox,
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: () => {
+        const name = f.name.value.trim();
+        if (!name) { toast('Give the step a name.', true); return; }
+        const out = { ...s, name, kind: f.kind.value };
+        out.id = s.id || uniqueId(name, w.steps.map(x => x.id));
+        for (const k of ['agents', 'parallel', 'gate', 'workflow', 'run', 'does', 'when', 'reads', 'writes', 'alongside_previous', 'loop']) delete out[k];
+        if (out.kind === 'agents') {
+          out.agents = agentBoxes.filter(c => c.checked).map(c => c.value);
+          if (parallel.checked) out.parallel = true;
+        }
+        if (out.kind === 'gate') out.gate = f.gate.value.trim();
+        if (out.kind === 'workflow') out.workflow = f.workflow.value;
+        if (out.kind === 'chief') { const run = f.run.value.split('\n').map(x => x.trim()).filter(Boolean); if (run.length) out.run = run; }
+        if (f.does.value.trim()) out.does = f.does.value.trim().replace(/\s+/g, ' ');
+        if (f.when.value.trim()) out.when = f.when.value.trim();
+        if (alongside.checked) out.alongside_previous = true;
+        if (csv(f.reads.value).length) out.reads = csv(f.reads.value);
+        if (csv(f.writes.value).length) out.writes = csv(f.writes.value);
+        if (hasLoop.checked) {
+          out.loop = { back_to: backTo.value === '__self' ? out.id : backTo.value, when: loopWhen.value.trim() };
+          if (loopMax.value) out.loop.max = Number(loopMax.value);
+        }
+        if (editing) w.steps[index] = out; else w.steps.splice(insertAt, 0, out);
+        close(); wfChanged();
+      } }, editing ? 'Apply' : 'Add step'))
+  ]);
+}
+
+function workflowSettingsDialog(w) {
+  const rules = state.data.rules;
+  const name = el('input', { id: 'wf-name', value: w.name || '' });
+  const group = el('select', { id: 'wf-group' }, (rules.groups || []).map(g => el('option', { value: g, selected: w.group === g }, GROUP_LABELS[g] || g)));
+  const trigger = el('input', { id: 'wf-trigger', value: w.trigger || '', placeholder: 'e.g. Every Monday, or when a product reaches internal alpha' });
+  const summary = el('textarea', { id: 'wf-summary' }); summary.value = w.summary || '';
+  const guide = el('input', { id: 'wf-guide', value: w.guide || '', placeholder: 'Optional: a skill file with how-to detail' });
+  const callers = callersOf(state.wf, w.id), protectedBy = (rules.required || []).some(r => r.workflow === w.id);
+  openDialog(close => [
+    el('h2', {}, 'Workflow settings'),
+    el('label', {}, 'Name', name), el('label', {}, 'Group', group), el('label', {}, 'When it runs', trigger),
+    el('label', {}, 'Summary', summary), el('label', {}, 'How-to guide', guide),
+    el('p', { class: 'muted small' }, `Id: ${w.id}`),
+    el('div', { class: 'row end' },
+      el('button', { class: 'danger small', type: 'button', disabled: protectedBy || callers.length > 0,
+        title: protectedBy ? 'This workflow has required steps.' : callers.length ? `Used by: ${callers.join(', ')}` : null,
+        onclick: () => {
+          if (!window.confirm(`Delete the workflow “${w.name}”?`)) return;
+          state.wf.workflows = state.wf.workflows.filter(x => x !== w); state.wfSel = state.wf.workflows[0]?.id; close(); wfChanged();
+        } }, 'Delete workflow'),
+      el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: () => {
+        if (!name.value.trim()) { toast('Give the workflow a name.', true); return; }
+        Object.assign(w, { name: name.value.trim(), group: group.value, trigger: trigger.value.trim(), summary: summary.value.trim().replace(/\s+/g, ' ') });
+        if (guide.value.trim()) w.guide = guide.value.trim(); else delete w.guide;
+        close(); wfChanged();
+      } }, 'Apply'))
+  ]);
+}
+
+function newWorkflowDialog() {
+  const name = el('input', { id: 'nw-name', placeholder: 'e.g. Weekly video' });
+  const trigger = el('input', { id: 'nw-trigger', placeholder: 'e.g. Every Monday' });
+  const summary = el('textarea', { id: 'nw-summary', placeholder: 'What it is for' });
+  const copyFrom = el('select', { id: 'nw-copy' }, el('option', { value: '' }, 'Start empty'), state.wf.workflows.map(w => el('option', { value: w.id }, `Copy the steps of: ${w.name}`)));
+  openDialog(close => [
+    el('h2', {}, 'New workflow'),
+    el('label', {}, 'Name', name), el('label', {}, 'When it runs', trigger), el('label', {}, 'Summary', summary), el('label', {}, 'Steps', copyFrom),
+    el('p', { class: 'muted small' }, 'The team runs it when you send the command “Run a workflow”, or from its Run… button.'),
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: () => {
+        if (!name.value.trim()) { toast('Give the workflow a name.', true); return; }
+        const id = uniqueId(name.value, state.wf.workflows.map(w => w.id));
+        const source = workflowById(copyFrom.value);
+        state.wf.workflows.push({ id, name: name.value.trim(), group: 'custom', trigger: trigger.value.trim(), summary: summary.value.trim(),
+          steps: source ? clone(source.steps) : [] });
+        state.wfSel = id; state.wfEdit = true; close(); wfChanged();
+      } }, 'Create'))
+  ]);
+}
+
+function runWorkflowDialog(w) {
+  if (state.wfDirty) { toast('Save or discard your workflow changes first, so the team runs what you see.', true); return; }
+  const d = state.data;
+  const subject = el('select', { id: 'run-subject' }, el('option', { value: '' }, 'No product or video'),
+    d.products.map(p => el('option', { value: p.slug }, `Product: ${p.name}`)), d.videos.map(v => el('option', { value: v.slug }, `Video: ${v.title}`)));
+  const notes = el('textarea', { id: 'run-notes', placeholder: 'Optional: anything the team should know' });
+  openDialog(close => [
+    el('h2', {}, `Run “${w.name}”`),
+    el('label', {}, 'On', subject), el('label', {}, 'Notes', notes),
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: async e => {
+        const issue = await sendCommand(`[factory] Run workflow ${w.id}${subject.value ? ` on ${subject.value}` : ''}`,
+          COMMANDS.find(c => c.id === 'workflow').text({ workflow: w.id, subject: subject.value, notes: notes.value.trim() }), e.currentTarget);
+        if (issue) { close(); location.hash = `#thread-${issue.number}`; }
+      } }, 'Send to the team'))
+  ]);
+}
+
+function whoWorksWithWhom() {
+  const org = state.data.org, agents = agentsOf(org);
+  if (!agents[state.wfAgent]) state.wfAgent = Object.keys(agents)[0];
+  const select = el('select', { id: 'w-agent' }, org.departments.filter(d => d.members.some(m => m.kind === 'agent')).map(d =>
+    el('optgroup', { label: d.name }, d.members.filter(m => m.kind === 'agent').map(m => el('option', { value: m.id, selected: m.id === state.wfAgent }, m.title)))));
+  select.addEventListener('change', () => { state.wfAgent = select.value; route(); });
+  const r = interactions(state.wf, org, state.wfAgent);
+  const list = (title, items, empty) => el('div', { class: 'card' }, el('h3', {}, title),
+    items.length ? el('ul', { class: 'plain' }, items.map(e => el('li', {},
+      el('b', {}, roleName(e.who, agents)), agents[e.who]?.active === false ? ' (silenced)' : '',
+      el('div', { class: 'small muted' }, e.where.join(' · ')),
+      e.files?.length ? el('div', { class: 'small' }, `Files: ${e.files.join(', ')}`) : null)))
+      : el('p', { class: 'muted small' }, empty));
+  return el('div', { class: 'stack' },
+    el('label', { style: 'max-width:420px' }, 'Agent', select),
+    el('p', { class: 'small' }, r.steps.length ? `${roleName(state.wfAgent, agents)} works in ${r.steps.length} step${r.steps.length > 1 ? 's' : ''}: ` : 'Not in any workflow yet.',
+      ...r.steps.flatMap((st, k) => [k ? ' · ' : '', el('button', { type: 'button', class: 'linkish', onclick: () => selectWorkflow(st.workflow) }, `${st.workflowName} › ${st.name}`)])),
+    el('div', { class: 'grid' },
+      list('Gets work from', r.from, 'Nobody: it starts its workflows.'),
+      list('Works alongside', r.alongside, 'Works alone in its steps.'),
+      list('Hands work to', r.to, 'Nobody: its steps end a workflow.')));
+}
+
+function unsavedWorkflowsBar() {
+  if (!state.wfDirty) return null;
+  const errs = state.wfErrors;
+  return el('div', { class: 'unsaved' },
+    el('div', { class: 'stack', style: 'gap:6px' },
+      el('span', {}, errs.length ? `Fix ${errs.length === 1 ? 'this problem' : `these ${errs.length} problems`} before saving:` : 'Unsaved changes to the workflows'),
+      errs.length ? el('ul', { class: 'errs small' }, errs.slice(0, 5).map(e => el('li', {}, e)), errs.length > 5 ? el('li', {}, `and ${errs.length - 5} more`) : null) : null),
+    el('div', { class: 'row' },
+      el('button', { class: 'ghost small', type: 'button', style: 'color:inherit', onclick: () => {
+        state.wf = clone(state.data.workflows); state.wfDirty = false; state.wfErrors = []; route();
+      } }, 'Discard'),
+      el('button', { class: 'small', type: 'button', disabled: errs.length > 0, onclick: e => saveWorkflows(e.currentTarget) }, 'Save')));
+}
+
+async function saveWorkflows(button) {
+  const ok = await busy(button, async () => {
+    const errs = validateWorkflows(state.wf, state.data.rules, state.data.org);
+    if (errs.length) throw new Error(errs[0]);
+    const current = await state.gh.file('company/workflows.json');
+    if (current.sha !== state.data.wfSha) throw new Error('Someone changed the workflows on GitHub since you loaded them. Refresh, then redo your changes.');
+    await state.gh.commit('main', { 'company/workflows.json': JSON.stringify(state.wf, null, 2) + '\n' }, 'chore(company): CEO updates the workflows (Factory Control)');
+    toast('Workflows saved. The team follows them from its next step; the diagrams on GitHub refresh in a minute.');
+    return true;
+  });
+  if (!ok) return;
+  state.wfDirty = false;
+  refresh(true);
+}
+
 // ---------- routing ----------
 async function route() {
   const hash = location.hash.slice(1) || 'overview';
@@ -664,13 +1022,13 @@ async function route() {
   const view = $('view');
   if (!state.gh && tab !== 'settings') { view.replaceChildren(needsSetup()); return; }
   if (state.loading && tab !== 'settings') view.replaceChildren(el('p', { class: 'muted pad' }, 'Loading the company…'));
-  const views = { overview: viewOverview, organisation: viewOrganisation, projects: viewProjects, team: viewTeam, settings: viewSettings };
+  const views = { overview: viewOverview, organisation: viewOrganisation, workflows: viewWorkflows, projects: viewProjects, team: viewTeam, settings: viewSettings };
   const node = hash.startsWith('thread-') ? await viewThread(Number(hash.slice(7))) : (views[tab] || viewOverview)();
   view.replaceChildren(node);
 }
 
 window.addEventListener('hashchange', () => { route(); $('view').focus({ preventScroll: true }); window.scrollTo(0, 0); });
-window.addEventListener('beforeunload', e => { if (state.orgDirty) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('beforeunload', e => { if (state.orgDirty || state.wfDirty) { e.preventDefault(); e.returnValue = ''; } });
 $('refresh').addEventListener('click', () => refresh());
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 

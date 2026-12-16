@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import {
   field, known, parseStatus, storyStatus, pickNewest, companyStage, currentMode, isMemberActive, phaseOf, waitingGate,
-  parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, COMMANDS, SLUG_RE
+  parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, COMMANDS, SLUG_RE,
+  validateWorkflows, lanesFor, interactions, stepGroups, uniqueId, moveItem, callersOf, requiredRule
 } from '../js/model.js';
 
 const FACTORY = process.env.FACTORY_DIR || '../factory';
@@ -151,4 +152,82 @@ test('the org chart has unique ids that match agent files', { skip: !existsSync(
     assert.ok(existsSync(`${FACTORY}/.claude/agents/${m.id}.md`), m.id);
     assert.ok(SLUG_RE.test(m.id), m.id);
   }
+});
+
+// ---- Workflows: the same cases as Factory's tests/test_workflows.py, on the real files ----
+const HAS_WF = existsSync(`${FACTORY}/company/workflows.json`);
+const real = () => ({
+  data: JSON.parse(readFileSync(`${FACTORY}/company/workflows.json`, 'utf8')),
+  rules: JSON.parse(readFileSync(`${FACTORY}/company/workflow-rules.json`, 'utf8')),
+  org: JSON.parse(readFileSync(`${FACTORY}/company/org.json`, 'utf8'))
+});
+const wfOf = (d, id) => d.workflows.find(w => w.id === id);
+const stepOf = (d, wid, sid) => wfOf(d, wid).steps.find(s => s.id === sid);
+const errorsAfter = change => { const { data, rules, org } = real(); change(data); return validateWorkflows(data, rules, org); };
+const has = (errs, text) => assert.ok(errs.some(e => e.includes(text)), `expected "${text}" in:\n${errs.join('\n')}`);
+
+test('the company workflows are valid', { skip: !HAS_WF }, () => {
+  const { data, rules, org } = real();
+  assert.deepEqual(validateWorkflows(data, rules, org), []);
+});
+
+test('rules block removing gates, reordering tests and code, and more rounds', { skip: !HAS_WF }, () => {
+  has(errorsAfter(d => wfOf(d, 'discover').steps.pop()), 'discover › g1 is required');
+  has(errorsAfter(d => Object.assign(stepOf(d, 'design', 'g2'), { kind: 'agents', agents: ['architect'] })), "design › g2 must stay a 'gate' step");
+  has(errorsAfter(d => { const s = wfOf(d, 'build-story').steps; [s[0], s[1]] = [s[1], s[0]]; }), 'keep red → green');
+  has(errorsAfter(d => stepOf(d, 'build-story', 'green').agents.push('test-engineer')), "can't share a step");
+  has(errorsAfter(d => { stepOf(d, 'build-story', 'review').loop.max = 4; }), 'at most 3 rounds');
+  has(errorsAfter(d => { delete stepOf(d, 'build-story', 'review').loop; }), 'must keep its retry loop');
+  has(errorsAfter(d => { stepOf(d, 'build-story', 'checks').run = ['scripts/gate.sh apps/<slug>']; }), 'must run scripts/check-test-tamper.sh');
+  has(errorsAfter(d => stepOf(d, 'discover', 'draft').agents.push('ghost-writer')), "'ghost-writer' is not an agent");
+  has(errorsAfter(d => { stepOf(d, 'discover', 'revise').loop.back_to = 'g1'; }), 'only go back to this step or an earlier one');
+  has(errorsAfter(d => wfOf(d, 'plan').steps.push({ id: 'more', name: 'More', kind: 'workflow', workflow: 'nope' })), "there is no workflow 'nope'");
+  has(errorsAfter(d => wfOf(d, 'build-story').steps.push({ id: 'again', name: 'Again', kind: 'workflow', workflow: 'build' })), 'in a circle');
+  has(errorsAfter(d => { stepOf(d, 'discover', 'questions').agents = ['product-owner']; }), "only steps of kind 'agents' name agents");
+});
+
+test('the CEO can change ordinary steps and add workflows', { skip: !HAS_WF }, () => {
+  assert.deepEqual(errorsAfter(d => {
+    const draft = stepOf(d, 'discover', 'draft'); draft.agents = draft.agents.filter(a => a !== 'pricing-strategist');
+    wfOf(d, 'discover').steps.splice(1, 0, { id: 'ux-sketch', name: 'Quick UX sketch', kind: 'agents', agents: ['ux-designer'] });
+    d.workflows.push({ id: 'weekly-video', name: 'Weekly video', group: 'custom', trigger: 'Every Monday', steps: [
+      { id: 'plan', name: 'Pick a topic', kind: 'agents', agents: ['content-strategist'] },
+      { id: 'make', name: 'Make it', kind: 'workflow', workflow: 'video' }] });
+  }), []);
+});
+
+test('lanes: CEO, Chief of Staff, then departments in org order', { skip: !HAS_WF }, () => {
+  const { data, org } = real();
+  assert.deepEqual(lanesFor(wfOf(data, 'discover'), org).map(l => l.id), ['ceo', 'chief', 'product', 'marketing']);
+  assert.deepEqual(lanesFor(wfOf(data, 'build-story'), org).map(l => l.id), ['ceo', 'chief', 'engineering', 'quality']);
+});
+
+test('interactions: who hands work to whom', { skip: !HAS_WF }, () => {
+  const { data, org } = real();
+  const dev = interactions(data, org, 'developer');
+  assert.ok(dev.from.some(e => e.who === 'test-engineer' && e.files.includes('tests/')));
+  assert.ok(dev.to.some(e => e.who === 'chief'));
+  assert.ok(dev.from.some(e => e.who === 'code-reviewer' && /review asks for changes/.test(e.where[0])), 'the review loop sends work back');
+  const po = interactions(data, org, 'product-owner');
+  assert.ok(po.alongside.some(e => e.who === 'market-analyst'));
+  assert.ok(po.to.some(e => e.who === 'ceo'));
+});
+
+test('workflow helpers', () => {
+  assert.deepEqual(stepGroups([{}, { alongside_previous: true }, {}]), [[0, 1], [2]]);
+  assert.equal(uniqueId('Quick UX sketch!', []), 'quick-ux-sketch');
+  assert.equal(uniqueId('Draft', ['draft']), 'draft-2');
+  assert.equal(uniqueId('1 2 3', []), 'step');
+  assert.deepEqual(moveItem(['a', 'b', 'c'], 0, 1), ['b', 'a', 'c']);
+  assert.deepEqual(moveItem(['a', 'b'], 0, -1), ['a', 'b']);
+  const data = { workflows: [{ id: 'a', steps: [{ kind: 'workflow', workflow: 'b' }] }, { id: 'b', steps: [] }] };
+  assert.deepEqual(callersOf(data, 'b'), ['a']);
+  assert.equal(requiredRule({ required: [{ workflow: 'a', step: 'x' }] }, 'a', 'x').step, 'x');
+  assert.equal(requiredRule({ required: [] }, 'a', 'x'), undefined);
+});
+
+test('the run-a-workflow command names the skill and the subject', () => {
+  const c = COMMANDS.find(x => x.id === 'workflow');
+  assert.equal(c.text({ workflow: 'weekly-video', subject: 'pureskin', notes: '' }),
+    'Run the `/workflow` skill (.claude/skills/workflow/SKILL.md) for workflow `weekly-video` on `pureskin`.');
 });

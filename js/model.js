@@ -172,5 +172,172 @@ export const COMMANDS = [
   { id: 'finance', label: 'Finance review', needs: [], text: () => 'Run the `/finance review` skill (.claude/skills/finance/SKILL.md).' },
   { id: 'growth', label: 'Growth review (structure, tools, opportunities)', needs: [], text: () => 'Run the `/growth review` skill (.claude/skills/growth/SKILL.md).' },
   { id: 'video', label: 'Move a video forward', needs: ['video'], text: a => `Run the \`/studio\` skill (.claude/skills/studio/SKILL.md) for video \`${a.video}\`.` },
+  { id: 'workflow', label: 'Run a workflow', needs: ['workflow'], text: a => `Run the \`/workflow\` skill (.claude/skills/workflow/SKILL.md) for workflow \`${a.workflow}\`${a.subject ? ` on \`${a.subject}\`` : ''}.${a.notes ? ` ${a.notes}` : ''}` },
   { id: 'free', label: 'Anything else (write it yourself)', needs: [], text: () => '' }
 ];
+
+// ---- Workflows (company/workflows.json, checked against company/workflow-rules.json) ----
+// validateWorkflows mirrors validate() in Factory's scripts/workflows.py: keep the two in step.
+export const KIND_LABELS = { agents: 'Agents', chief: 'Chief of Staff', ceo: 'CEO', gate: 'Gate', workflow: 'Workflow' };
+export const GROUP_LABELS = { product: 'Product', video: 'Video', advisory: 'Advisory', custom: 'Custom' };
+
+export function agentsOf(org) {
+  const out = {};
+  for (const d of org.departments || []) for (const m of d.members || []) {
+    if (m.kind === 'agent') out[m.id] = { title: m.title || m.id, dept: d.id, deptName: d.name || d.id, active: isMemberActive(d, m) };
+  }
+  return out;
+}
+
+export function validateWorkflows(data, rules, org) {
+  const errors = [], known = agentsOf(org), kinds = rules.kinds || {}, maxRounds = rules.max_retry_rounds ?? 3;
+  const workflows = data.workflows || [], byId = new Map();
+  for (const w of workflows) {
+    const wid = String(w.id ?? '');
+    if (!SLUG_RE.test(wid)) errors.push(`Workflow id '${wid}' must be 2-41 lowercase letters, digits or dashes, starting with a letter.`);
+    if (byId.has(wid)) errors.push(`Workflow '${wid}' is defined twice.`);
+    byId.set(wid, w);
+    if (!String(w.name ?? '').trim()) errors.push(`${wid}: give the workflow a name.`);
+    if (!(rules.groups || []).includes(w.group)) errors.push(`${wid}: group must be one of ${(rules.groups || []).join(', ')}.`);
+    const steps = w.steps || [];
+    if (!steps.length) errors.push(`${wid}: add at least one step.`);
+    const seen = new Map();
+    steps.forEach((s, i) => {
+      const sid = String(s.id ?? ''), where = `${wid} › ${sid || i + 1}`;
+      if (!SLUG_RE.test(sid)) errors.push(`${where}: step id must be lowercase letters, digits or dashes.`);
+      if (seen.has(sid)) errors.push(`${where}: two steps have this id.`);
+      seen.set(sid, i);
+      if (!String(s.name ?? '').trim()) errors.push(`${where}: give the step a name.`);
+      if (!(s.kind in kinds)) errors.push(`${where}: kind must be one of ${Object.keys(kinds).join(', ')}.`);
+      const agents = s.agents || [];
+      if (s.kind === 'agents') {
+        if (!agents.length) errors.push(`${where}: choose at least one agent.`);
+        for (const a of agents) if (!(a in known)) errors.push(`${where}: '${a}' is not an agent in company/org.json.`);
+      } else if (agents.length) errors.push(`${where}: only steps of kind 'agents' name agents.`);
+      if (s.kind === 'gate' && !String(s.gate ?? '').trim()) errors.push(`${where}: name the gate (for example G1).`);
+      if (s.kind === 'workflow') {
+        if (!s.workflow) errors.push(`${where}: choose the workflow to run.`);
+        else if (s.workflow === wid) errors.push(`${where}: a workflow can't run itself; use a loop instead.`);
+      }
+      for (const rule of rules.never_together || []) {
+        if (rule.agents.every(a => agents.includes(a))) errors.push(`${where}: ${rule.agents.join(' and ')} can't share a step. ${rule.why}`);
+      }
+      const loop = s.loop;
+      if (loop) {
+        if (!seen.has(loop.back_to)) errors.push(`${where}: a loop can only go back to this step or an earlier one.`);
+        if (!String(loop.when ?? '').trim()) errors.push(`${where}: say when the loop repeats.`);
+        if ('max' in loop && !(Number.isInteger(loop.max) && loop.max >= 1 && loop.max <= maxRounds)) {
+          errors.push(`${where}: at most ${maxRounds} rounds (rule 8: retry cap, then escalate).`);
+        }
+      }
+    });
+  }
+  for (const w of workflows) for (const s of w.steps || []) {
+    if (s.kind === 'workflow' && s.workflow && !byId.has(s.workflow)) errors.push(`${w.id} › ${s.id}: there is no workflow '${s.workflow}'.`);
+  }
+  errors.push(...workflowCycles(byId));
+  for (const r of rules.required || []) {
+    const where = `${r.workflow} › ${r.step}`;
+    const step = (byId.get(r.workflow)?.steps || []).find(s => s.id === r.step);
+    if (!step) { errors.push(`${where} is required. ${r.why}`); continue; }
+    if (step.kind !== r.kind) errors.push(`${where} must stay a '${r.kind}' step. ${r.why}`);
+    if ('gate' in r && step.gate !== r.gate) errors.push(`${where} must stay gate ${r.gate}. ${r.why}`);
+    if ('workflow_ref' in r && step.workflow !== r.workflow_ref) errors.push(`${where} must run the '${r.workflow_ref}' workflow. ${r.why}`);
+    for (const a of r.agents || []) if (!(step.agents || []).includes(a)) errors.push(`${where} must include ${a}. ${r.why}`);
+    for (const script of r.run || []) if (!(step.run || []).some(c => c.includes(script))) errors.push(`${where} must run ${script}. ${r.why}`);
+    if ('loop_max' in r) {
+      const max = step.loop?.max;
+      if (!Number.isInteger(max) || max > r.loop_max) errors.push(`${where} must keep its retry loop, at most ${r.loop_max} rounds. ${r.why}`);
+    }
+  }
+  for (const o of rules.order || []) {
+    const ids = (byId.get(o.workflow)?.steps || []).map(s => s.id);
+    const pos = o.steps.filter(x => ids.includes(x)).map(x => ids.indexOf(x));
+    if (pos.some((p, i) => i && p < pos[i - 1])) errors.push(`${o.workflow}: keep ${o.steps.join(' → ')} in this order. ${o.why}`);
+  }
+  return errors;
+}
+
+function workflowCycles(byId) {
+  const calls = new Map([...byId].map(([id, w]) => [id, (w.steps || []).filter(s => s.kind === 'workflow' && byId.has(s.workflow)).map(s => s.workflow)]));
+  const state = new Map(), found = [];
+  const visit = (id, path) => {
+    state.set(id, 1);
+    for (const next of calls.get(id) || []) {
+      if (state.get(next) === 1) found.push(`Workflows call each other in a circle: ${[...path.slice(path.indexOf(next)), next].join(' → ')}.`);
+      else if (!state.get(next)) visit(next, [...path, next]);
+    }
+    state.set(id, 2);
+  };
+  for (const id of byId.keys()) if (!state.get(id)) visit(id, [id]);
+  return found;
+}
+
+// Which rule (if any) makes a step required: shown in the editor and used to lock it.
+export const requiredRule = (rules, wid, sid) => (rules?.required || []).find(r => r.workflow === wid && r.step === sid);
+
+// Steps that run together: a step with alongside_previous joins the group before it.
+export function stepGroups(steps) {
+  const groups = [];
+  steps.forEach((s, i) => { if (s.alongside_previous && groups.length) groups.at(-1).push(i); else groups.push([i]); });
+  return groups;
+}
+
+// Who takes part in a step: agent ids, or 'ceo' / 'chief'.
+export function participants(step) {
+  if (step.kind === 'agents') return step.agents || [];
+  return step.kind === 'ceo' || step.kind === 'gate' ? ['ceo'] : ['chief'];
+}
+
+// Swimlanes: the CEO, the Chief of Staff, then each department with an agent in the workflow, in org order.
+export function lanesFor(workflow, org) {
+  const agents = agentsOf(org), used = new Set();
+  for (const s of workflow.steps || []) for (const a of s.agents || []) if (agents[a]) used.add(agents[a].dept);
+  return [{ id: 'ceo', name: 'CEO' }, { id: 'chief', name: 'Chief of Staff' },
+    ...(org.departments || []).filter(d => used.has(d.id)).map(d => ({ id: d.id, name: d.name, active: isDeptActive(d) }))];
+}
+
+// For one agent: the steps it is in, who hands it work, who it hands work to, and who works alongside it.
+export function interactions(data, org, agentId) {
+  const steps = [], from = new Map(), to = new Map(), alongside = new Map();
+  const add = (map, who, where, files = []) => {
+    if (who === agentId) return;
+    const e = map.get(who) || { who, where: [], files: new Set() };
+    if (!e.where.includes(where)) e.where.push(where);
+    files.forEach(f => e.files.add(f));
+    map.set(who, e);
+  };
+  for (const w of data.workflows || []) {
+    const ss = w.steps || [], groups = stepGroups(ss), groupOf = i => groups.findIndex(g => g.includes(i));
+    const people = g => (groups[g] || []).flatMap(i => participants(ss[i]).map(p => [p, ss[i]]));
+    ss.forEach((s, i) => {
+      if (!(s.agents || []).includes(agentId)) return;
+      const where = `${w.name} › ${s.name}`, g = groupOf(i);
+      steps.push({ workflow: w.id, workflowName: w.name, step: s.id, index: i, name: s.name, when: s.when || '' });
+      for (const [p, ps] of people(g - 1)) add(from, p, where, ps.writes || []);
+      for (const [p] of people(g + 1)) add(to, p, where, s.writes || []);
+      for (const [p] of people(g)) add(alongside, p, where);
+      if (s.loop) { const j = ss.findIndex(x => x.id === s.loop.back_to); if (j >= 0) for (const p of participants(ss[j])) add(to, p, `${where} (when ${s.loop.when})`); }
+      ss.forEach((x, k) => { if (x.loop?.back_to === s.id && k !== i) for (const p of participants(x)) add(from, p, `${w.name} › ${x.name} (when ${x.loop.when})`); });
+    });
+  }
+  const list = m => [...m.values()].map(e => ({ ...e, files: [...e.files] }));
+  return { steps, from: list(from), to: list(to), alongside: list(alongside) };
+}
+
+export function uniqueId(base, taken) {
+  const slug = (String(base).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'step').replace(/^[^a-z]+/, '') || 'step';
+  let id = slug.slice(0, 36), n = 2;
+  while (taken.includes(id) || id.length < 2) id = `${slug.slice(0, 33)}-${n++}`;
+  return id;
+}
+
+export function moveItem(list, i, dir) {
+  const j = i + dir;
+  if (j < 0 || j >= list.length) return list;
+  const out = [...list]; [out[i], out[j]] = [out[j], out[i]];
+  return out;
+}
+
+// Workflows that run the given one, so it can't be deleted while they do.
+export const callersOf = (data, id) => (data.workflows || []).filter(w => (w.steps || []).some(s => s.kind === 'workflow' && s.workflow === id)).map(w => w.id);

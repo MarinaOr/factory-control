@@ -221,6 +221,88 @@ await step('a stale org.json is refused, changes stay', async () => {
   await page.getByRole('button', { name: 'Discard' }).click();
 });
 
+await step('workflows: architecture, swimlanes and who works with whom', async () => {
+  await page.getByRole('link', { name: 'Workflows' }).click();
+  await page.getByRole('heading', { name: 'How the company works' }).waitFor();
+  await page.locator('.abox', { hasText: 'Chief of Staff' }).waitFor();
+  await page.getByRole('button', { name: 'Discover', exact: true }).click();
+  const swim = page.locator('.swim');
+  await swim.locator('.shead', { hasText: 'Marketing' }).waitFor();
+  await swim.locator('.cell').getByText('Market Analyst (silenced)').waitFor();
+  await swim.locator('.cell').getByText('Approves G1').waitFor();
+  await page.locator('#w-agent').selectOption('developer');
+  const from = page.locator('.card', { has: page.getByRole('heading', { name: 'Gets work from' }) });
+  await from.getByText('Test Engineer').waitFor();
+  await page.screenshot({ path: join(SHOTS, 'workflows.png'), fullPage: true });
+});
+
+await step('edit a workflow: change agents, add a step; rules block a bad change', async () => {
+  await page.getByRole('button', { name: 'Edit workflows' }).click();
+  const row = name => page.locator('.srow', { has: page.locator('.sname', { hasText: name }) });
+  assert.ok(await row('Gate G1: PRD approved').getByRole('button', { name: 'Delete' }).isDisabled(), 'gates cannot be deleted');
+  await row('Draft the PRD and market view').getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('dialog').getByLabel('Pricing Strategist').uncheck();
+  await page.getByRole('dialog').getByRole('button', { name: 'Apply' }).click();
+  await row('Draft the PRD and market view').getByRole('button', { name: '+ Step after' }).click();
+  await page.locator('#st-name').fill('Quick UX sketch');
+  await page.getByRole('dialog').getByLabel('UX Designer').check();
+  await page.locator('#st-does').fill('Two screens to test the idea with the CEO.');
+  await page.screenshot({ path: join(SHOTS, 'workflow-step-dialog.png') });
+  await page.getByRole('dialog').getByRole('button', { name: 'Add step' }).click();
+  await row('Quick UX sketch').waitFor();
+  await page.getByText('Unsaved changes to the workflows').waitFor();
+  // A change that breaks a rule: code before tests.
+  await page.getByRole('button', { name: 'Build one story (TDD loop)', exact: true }).click();
+  await row('Red: failing tests').getByRole('button', { name: 'Move Red: failing tests down' }).click();
+  await page.getByText(/keep red → green → checks → audit → review in this order/).waitFor();
+  assert.ok(await page.locator('.unsaved').getByRole('button', { name: 'Save' }).isDisabled(), 'cannot save while a rule is broken');
+  await page.screenshot({ path: join(SHOTS, 'workflow-rule-broken.png') });
+  await row('Red: failing tests').getByRole('button', { name: 'Move Red: failing tests up' }).click();
+  await page.getByText('Unsaved changes to the workflows').waitFor();
+  await page.locator('.unsaved').getByRole('button', { name: 'Save' }).click();
+  await page.locator('.unsaved').waitFor({ state: 'detached' });
+  await page.getByText('Workflows saved.', { exact: false }).waitFor();
+  const saved = JSON.parse(textAt('main', 'company/workflows.json'));
+  const discover = saved.workflows.find(w => w.id === 'discover');
+  assert.deepEqual(discover.steps[0].agents, ['product-owner', 'market-analyst']);
+  assert.deepEqual([discover.steps[1].id, discover.steps[1].agents], ['quick-ux-sketch', ['ux-designer']]);
+  assert.deepEqual(saved.workflows.find(w => w.id === 'build-story').steps.map(s => s.id).slice(0, 2), ['red', 'green']);
+});
+
+await step('create a workflow from a copy and run it', async () => {
+  await page.getByRole('button', { name: 'Done editing' }).waitFor(); // still editing after a save
+  await page.getByRole('button', { name: 'New workflow' }).click();
+  await page.locator('#nw-name').fill('Weekly video');
+  await page.locator('#nw-trigger').fill('Every Monday');
+  await page.locator('#nw-copy').selectOption('video');
+  await page.getByRole('dialog').getByRole('button', { name: 'Create' }).click();
+  await page.locator('.wpanel').getByRole('heading', { name: 'Weekly video' }).waitFor();
+  await page.locator('.unsaved').getByRole('button', { name: 'Save' }).click();
+  await page.locator('.unsaved').waitFor({ state: 'detached' });
+  await page.getByText('Workflows saved.', { exact: false }).waitFor();
+  const saved = JSON.parse(textAt('main', 'company/workflows.json'));
+  const weekly = saved.workflows.find(w => w.id === 'weekly-video');
+  assert.equal(weekly.group, 'custom'); assert.equal(weekly.steps.length, 9);
+  await page.getByRole('button', { name: 'Weekly video', exact: true }).click();
+  await page.locator('.wpanel').getByRole('button', { name: 'Run…' }).click();
+  await page.locator('#run-notes').fill('Topic: three skin-care myths.');
+  await page.getByRole('dialog').getByRole('button', { name: 'Send to the team' }).click();
+  await page.getByRole('heading', { name: 'Run workflow weekly-video' }).waitFor();
+  const [, title, body] = calls.findLast(c => c[0] === 'issue');
+  assert.equal(title, '[factory] Run workflow weekly-video');
+  assert.match(body, /Run the `\/workflow` skill \(\.claude\/skills\/workflow\/SKILL\.md\) for workflow `weekly-video`\. Topic: three skin-care myths\./);
+});
+
+await step('an agent still used in a workflow cannot be removed', async () => {
+  await page.getByRole('link', { name: 'Organisation' }).click();
+  await page.locator('.member', { hasText: 'Scriptwriter' }).getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByText(/Take these agents out of the workflows first/).waitFor();
+  assert.ok(JSON.parse(textAt('main', 'company/org.json')).departments.some(d => d.members.some(m => m.id === 'scriptwriter')));
+  await page.getByRole('button', { name: 'Discard' }).click();
+});
+
 await step('decide a proposal', async () => {
   await page.getByRole('link', { name: 'Overview' }).click();
   await page.locator('.item', { hasText: 'P-001' }).getByRole('button', { name: 'Accept' }).click();
@@ -314,6 +396,12 @@ await step('phone layout', async () => {
   await phone.getByRole('link', { name: 'Projects' }).click();
   await phone.getByRole('heading', { name: 'Projects' }).waitFor();
   await phone.screenshot({ path: join(SHOTS, 'phone-projects.png') });
+  await phone.getByRole('link', { name: 'Workflows' }).click();
+  await phone.getByRole('button', { name: 'Build one story (TDD loop)', exact: true }).click();
+  await phone.locator('.who-inline', { hasText: 'Test Engineer' }).first().waitFor();
+  const wide = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  assert.ok(wide <= 0, `workflows: no sideways scrolling (overflow ${wide}px)`);
+  await phone.screenshot({ path: join(SHOTS, 'phone-workflows.png'), fullPage: true });
 });
 
 await step('manifest and icons load', async () => {
