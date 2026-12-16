@@ -155,6 +155,9 @@ await page.goto(URL0);
 await step('first run asks to connect', async () => {
   await page.getByRole('heading', { name: 'Connect your company' }).waitFor();
   await page.getByRole('button', { name: 'Open Settings' }).click();
+  await page.locator('#s-token').fill('github_pat_TEST');
+  await page.getByRole('button', { name: 'Save and test' }).click(); // owner left empty, as a CEO once did
+  await page.getByText('Fill in Owner: your GitHub user name').waitFor();
   await page.locator('#s-owner').fill('o');
   await page.locator('#s-token').fill('github_pat_TEST');
   await page.getByRole('button', { name: 'Save and test' }).click();

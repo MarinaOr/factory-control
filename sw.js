@@ -1,6 +1,6 @@
 // Caches the app's own files so it opens offline and installs as an app.
 // Never caches GitHub API responses: company data always comes fresh from GitHub, and the token never touches the cache.
-const CACHE = 'factory-control-v2';
+const CACHE = 'factory-control-v3';
 const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/github.js', 'js/model.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png'];
 

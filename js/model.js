@@ -341,3 +341,14 @@ export function moveItem(list, i, dir) {
 
 // Workflows that run the given one, so it can't be deleted while they do.
 export const callersOf = (data, id) => (data.workflows || []).filter(w => (w.steps || []).some(s => s.kind === 'workflow' && s.workflow === id)).map(w => w.id);
+
+// Settings: explain a missing or wrong field before trying GitHub (returns '' when the fields look right).
+export function connectionProblem({ owner = '', repo = '', token = '' }) {
+  if (!owner.trim()) return 'Fill in Owner: your GitHub user name (for example MarinaOr).';
+  if (/github\.com/i.test(owner) || owner.includes('/')) return 'Owner is just the user name (for example MarinaOr), not a link.';
+  if (!repo.trim()) return 'Fill in Repository: Factory.';
+  if (!token.trim()) return 'Paste your GitHub token.';
+  if (/^sk-ant-/.test(token.trim())) return 'That is your Claude token. It belongs in Factory’s GitHub secret CLAUDE_CODE_OAUTH_TOKEN, not here. Paste the GitHub token (it starts with github_pat_).';
+  if (/\s/.test(token.trim())) return 'The token has a space or line break in it: copy it again in one piece.';
+  return '';
+}

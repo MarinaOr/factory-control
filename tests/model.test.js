@@ -5,7 +5,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import {
   field, known, parseStatus, storyStatus, pickNewest, companyStage, currentMode, isMemberActive, phaseOf, waitingGate,
   parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, COMMANDS, SLUG_RE,
-  validateWorkflows, lanesFor, interactions, stepGroups, uniqueId, moveItem, callersOf, requiredRule
+  validateWorkflows, connectionProblem, lanesFor, interactions, stepGroups, uniqueId, moveItem, callersOf, requiredRule
 } from '../js/model.js';
 
 const FACTORY = process.env.FACTORY_DIR || '../factory';
@@ -230,4 +230,14 @@ test('the run-a-workflow command names the skill and the subject', () => {
   const c = COMMANDS.find(x => x.id === 'workflow');
   assert.equal(c.text({ workflow: 'weekly-video', subject: 'pureskin', notes: '' }),
     'Run the `/workflow` skill (.claude/skills/workflow/SKILL.md) for workflow `weekly-video` on `pureskin`.');
+});
+
+test('connection fields are explained before calling GitHub', () => {
+  assert.match(connectionProblem({ owner: '', repo: 'Factory', token: 'github_pat_x' }), /Fill in Owner/);
+  assert.match(connectionProblem({ owner: 'https://github.com/MarinaOr', repo: 'Factory', token: 'github_pat_x' }), /not a link/);
+  assert.match(connectionProblem({ owner: 'MarinaOr', repo: '', token: 'github_pat_x' }), /Repository/);
+  assert.match(connectionProblem({ owner: 'MarinaOr', repo: 'Factory', token: '' }), /Paste your GitHub token/);
+  assert.match(connectionProblem({ owner: 'MarinaOr', repo: 'Factory', token: 'sk-ant-oat01-abc' }), /Claude token/);
+  assert.match(connectionProblem({ owner: 'MarinaOr', repo: 'Factory', token: 'github_pat_a b' }), /space or line break/);
+  assert.equal(connectionProblem({ owner: 'MarinaOr', repo: 'Factory', token: 'github_pat_abc' }), '');
 });

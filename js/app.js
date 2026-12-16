@@ -2,7 +2,7 @@ import { GitHub, GitHubError } from './github.js';
 import {
   PRODUCT_PHASES, VIDEO_STAGES, PRODUCT_TYPES, AGENT_TOOLS, COMMANDS, SLUG_RE, RING_BY_STAGE,
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
-  waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known,
+  waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known, connectionProblem,
   KIND_LABELS, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf
 } from './model.js';
 
@@ -625,7 +625,10 @@ function viewSettings() {
       el('div', { class: 'row end' },
         c.token ? el('button', { class: 'ghost', type: 'button', onclick: () => { saveCfg({}); connect(); state.data = null; toast('Token removed from this device.'); route(); } }, 'Forget token') : null,
         el('button', { type: 'button', onclick: async e => {
-          saveCfg({ owner: owner.value.trim(), repo: repo.value.trim(), token: token.value.trim() }); connect();
+          const fields = { owner: owner.value.trim(), repo: repo.value.trim(), token: token.value.trim() };
+          const problem = connectionProblem(fields);
+          if (problem) { toast(problem, true); return; }
+          saveCfg(fields); connect();
           const ok = await busy(e.currentTarget, async () => { const me = await state.gh.me(); saveCfg({ ...state.cfg, login: me.login }); return true; });
           if (ok) { await refresh(true); checkSetup($('setup-result')); }
         } }, 'Save and test'))),
@@ -635,7 +638,7 @@ function viewSettings() {
 }
 
 async function checkSetup(out) {
-  if (!state.gh) { out.replaceChildren(el('p', {}, 'Add a token first.')); return; }
+  if (!state.gh) { out.replaceChildren(el('p', {}, connectionProblem(state.cfg) || 'Press Save and test first.')); return; }
   const line = (ok, text) => el('p', {}, ok ? '✓ ' : '✗ ', text);
   const rows = [];
   try {
