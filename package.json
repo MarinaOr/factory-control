@@ -1,0 +1,11 @@
+{
+  "name": "factory-control",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Installable app to run the Factory AI company from a phone or computer.",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "e2e": "node tests/e2e.mjs"
+  }
+}

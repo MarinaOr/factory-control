@@ -1,0 +1,76 @@
+# Factory Control
+
+An installable app (PWA) for running the **Factory** AI company from a phone or a computer:
+
+- **Overview**: the company's stage, what waits for you (gates, video approvals, proposals), pull requests to merge, and conversations with the team.
+- **Organisation**: every department and agent. Switch them on or off (silenced agents can't run), edit roles, move or remove staff, and add agents or departments. All changes are saved together as one commit.
+- **Projects**: products grouped by type, read from every working branch so you also see products still in progress, plus videos. You can create a new product or video from the company templates.
+- **Team**: send a command to the Chief of Staff and answer its questions in a thread.
+
+The app contains **no data and no keys**. It talks straight from your device to the GitHub API with a token that stays on
+your device. Your company lives in your private Factory repository. The team runs on GitHub Actions with your Claude
+subscription, so it costs nothing extra.
+
+```
+ your phone / computer                     GitHub (your private Factory repo)
+ ┌──────────────────┐   GitHub API        ┌───────────────────────────────────────┐
+ │ Factory Control  │ ──────────────────▶ │ company/org.json, apps/, studio/, …   │
+ │ (this app)       │  token on device    │ issue labelled factory-command        │
+ └──────────────────┘                     │   └▶ Actions: Claude Code (your Pro)  │
+                                          │        works on a branch, opens a PR  │
+                                          └───────────────────────────────────────┘
+```
+
+## Setup (once)
+
+1. **Open the app**: `https://<your-github-user>.github.io/factory-control/`.
+2. **Install it.**
+   - Android: in Chrome, menu → *Install app* (or *Add to Home screen*).
+   - Windows or Mac: click the install icon in the address bar of Chrome or Edge.
+3. **Make Factory private** (recommended): Factory → Settings → General → Danger Zone → Change visibility.
+4. **Create a token**: GitHub → Settings → Developer settings → *Fine-grained tokens* → Generate.
+   - Repository access: *Only select repositories* → Factory.
+   - Permissions: **Contents**, **Issues** and **Pull requests** set to *Read and write*; **Actions** set to *Read*.
+   - Set an expiry date, then paste the token in the app's Settings and press *Save and test*.
+5. **Connect Claude**:
+   - On your computer, install Claude Code and run `claude setup-token`.
+   - In Factory → Settings → Secrets and variables → Actions, add a secret named `CLAUDE_CODE_OAUTH_TOKEN` with that value.
+6. **Install the Claude GitHub app** on Factory only: <https://github.com/apps/claude>.
+7. **Test it**: Team → *Company status report* → *Send*. A reply appears in the thread within a few minutes.
+
+**Costs.** Commands count against your Claude Pro usage limits. They also use GitHub Actions minutes, and private
+repositories get 2,000 free minutes a month on GitHub Free. The app itself is hosted free on GitHub Pages.
+
+**Security.**
+- Whoever holds the token can change Factory. Keep it only on your own devices, give it an expiry date, and press
+  *Forget token* on any device you stop using.
+- The app never sends the token anywhere except `api.github.com`, and the offline cache never stores data from GitHub.
+
+## How it changes Factory
+
+| Action in the app | What happens in Factory |
+|---|---|
+| Save the organisation | one commit to `main`: `company/org.json` plus new or removed `.claude/agents/<id>.md` (refused if someone changed org.json in the meantime) |
+| Silence an agent or department | `"active": false` in org.json; Factory's `guard-agents.py` hook then blocks it |
+| Accept, park or reject a proposal | rewrites its `Status` and `Decision` lines in `company/proposals.md` |
+| New product or video | renders `templates/app` or `templates/video` into `apps/<slug>` or `studio/<slug>` on `main`, and can start discovery |
+| Approve a gate, *Next step*, any command | opens an issue labelled `factory-command`; the `factory-command` workflow runs the Chief of Staff |
+| Reply in a thread | an issue comment starting with `@claude` |
+| Merge | merges the pull request (after checking it has no conflicts) |
+
+After direct edits on `main`, Factory's `factory-refresh` workflow regenerates the company dashboard.
+
+## Development
+
+There is no build step and there are no dependencies: plain HTML, CSS and JavaScript modules.
+
+```bash
+python3 -m http.server 8000                # then open http://localhost:8000
+node --test tests/*.test.js                # unit tests (set FACTORY_DIR=../factory to also check against a Factory checkout)
+FACTORY_DIR=../factory node tests/e2e.mjs  # browser test against a fake GitHub API (needs Playwright)
+```
+
+- `js/model.js`: parsing and rules, with no network and no DOM. It mirrors `scripts/company-dashboard.py` in Factory.
+- `js/github.js`: a small client for the GitHub REST API.
+- `js/app.js`: the views.
+- `sw.js`: caches only the app's own files.

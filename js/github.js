@@ -1,0 +1,103 @@
+// Minimal GitHub REST client for Factory Control. Runs in the browser with the CEO's token; nothing else is contacted.
+
+export class GitHubError extends Error {
+  constructor(status, message, body) { super(message); this.status = status; this.body = body; }
+}
+
+const enc = new TextEncoder(), dec = new TextDecoder();
+export const fromBase64 = b64 => dec.decode(Uint8Array.from(atob(b64.replace(/\s/g, '')), c => c.charCodeAt(0)));
+export const toBase64 = text => { let s = ''; for (const b of enc.encode(text)) s += String.fromCharCode(b); return btoa(s); };
+
+export class GitHub {
+  constructor({ token, owner, repo, api = 'https://api.github.com' }) {
+    Object.assign(this, { token, owner, repo, api });
+    this.blobCache = new Map();
+  }
+
+  get base() { return `${this.api}/repos/${this.owner}/${this.repo}`; }
+
+  async request(method, url, body) {
+    const res = await fetch(url.startsWith('http') ? url : this.base + url, {
+      method,
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${this.token}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        ...(body ? { 'Content-Type': 'application/json' } : {})
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      cache: 'no-store'
+    });
+    if (res.status === 204) return null;
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new GitHubError(res.status, (data && data.message) || res.statusText, data);
+    return data;
+  }
+
+  get(url) { return this.request('GET', url); }
+  post(url, body) { return this.request('POST', url, body); }
+  patch(url, body) { return this.request('PATCH', url, body); }
+  put(url, body) { return this.request('PUT', url, body); }
+
+  repoInfo() { return this.get(''); }
+  me() { return this.request('GET', `${this.api}/user`); }
+
+  async branches() {
+    const all = [];
+    for (let page = 1; page < 10; page++) {
+      const batch = await this.get(`/branches?per_page=100&page=${page}`);
+      all.push(...batch);
+      if (batch.length < 100) break;
+    }
+    return all;
+  }
+
+  tree(ref) { return this.get(`/git/trees/${encodeURIComponent(ref)}?recursive=1`); }
+
+  async blob(sha) {
+    if (!this.blobCache.has(sha)) {
+      this.blobCache.set(sha, this.get(`/git/blobs/${sha}`).then(b => fromBase64(b.content)));
+    }
+    return this.blobCache.get(sha);
+  }
+
+  async file(path, ref = 'main') {
+    const f = await this.get(`/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`);
+    return { text: fromBase64(f.content), sha: f.sha };
+  }
+
+  async headSha(branch) { return (await this.get(`/git/ref/heads/${encodeURIComponent(branch)}`)).object.sha; }
+
+  createBranch(name, sha) { return this.post('/git/refs', { ref: `refs/heads/${name}`, sha }); }
+
+  // Commit several files at once. files: { path: text, otherPath: null (delete) }.
+  async commit(branch, files, message) {
+    const parent = await this.headSha(branch);
+    const parentCommit = await this.get(`/git/commits/${parent}`);
+    const tree = await this.post('/git/trees', {
+      base_tree: parentCommit.tree.sha,
+      tree: Object.entries(files).map(([path, content]) =>
+        content === null ? { path, mode: '100644', type: 'blob', sha: null } : { path, mode: '100644', type: 'blob', content })
+    });
+    const commit = await this.post('/git/commits', { message, tree: tree.sha, parents: [parent] });
+    await this.patch(`/git/refs/heads/${encodeURIComponent(branch)}`, { sha: commit.sha });
+    return commit;
+  }
+
+  issues(label, state = 'all') { return this.get(`/issues?labels=${encodeURIComponent(label)}&state=${state}&per_page=50&sort=updated`); }
+  issue(n) { return this.get(`/issues/${n}`); }
+  comments(n) { return this.get(`/issues/${n}/comments?per_page=100`); }
+  createIssue(title, body, labels) { return this.post('/issues', { title, body, labels }); }
+  comment(n, body) { return this.post(`/issues/${n}/comments`, { body }); }
+  closeIssue(n) { return this.patch(`/issues/${n}`, { state: 'closed' }); }
+
+  async ensureLabel(name, color, description) {
+    try { await this.get(`/labels/${encodeURIComponent(name)}`); }
+    catch (e) { if (e.status === 404) await this.post('/labels', { name, color, description }); else throw e; }
+  }
+
+  pulls() { return this.get('/pulls?state=open&per_page=50'); }
+  pull(n) { return this.get(`/pulls/${n}`); }
+  merge(n, sha) { return this.put(`/pulls/${n}/merge`, { merge_method: 'merge', sha }); }
+  runs() { return this.get('/actions/runs?per_page=10'); }
+}
