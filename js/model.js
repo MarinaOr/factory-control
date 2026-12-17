@@ -173,13 +173,31 @@ export const COMMANDS = [
   { id: 'growth', label: 'Growth review (structure, tools, opportunities)', needs: [], text: () => 'Run the `/growth review` skill (.claude/skills/growth/SKILL.md).' },
   { id: 'video', label: 'Move a video forward', needs: ['video'], text: a => `Run the \`/studio\` skill (.claude/skills/studio/SKILL.md) for video \`${a.video}\`.` },
   { id: 'workflow', label: 'Run a workflow', needs: ['workflow'], text: a => `Run the \`/workflow\` skill (.claude/skills/workflow/SKILL.md) for workflow \`${a.workflow}\`${a.subject ? ` on \`${a.subject}\`` : ''}.${a.notes ? ` ${a.notes}` : ''}` },
+  { id: 'setup', label: 'Change teams, roles or workflows (Ask Claude)', needs: [], wrap: true, text: () => '' },
   { id: 'free', label: 'Anything else (write it yourself)', needs: [], text: () => '' }
 ];
+
+// ---- Ask Claude: setup changes in plain words, made by the Chief of Staff with Factory's /change-setup skill ----
+// about: what the request is about, e.g. [{ kind: 'agent', id: 'developer', name: 'Developer' }].
+const ABOUT_KIND = { department: 'Department', agent: 'Agent', workflow: 'Workflow', step: 'Step' };
+export function setupRequest(request, about = []) {
+  const quote = String(request).trim().split('\n').map(l => `> ${l}`.trimEnd()).join('\n');
+  const lines = [
+    'Run the `/change-setup` skill (.claude/skills/change-setup/SKILL.md) for this change I, the CEO, want:', '', quote
+  ];
+  if (about.length) lines.push('', 'It is about:', ...about.map(a => `- ${ABOUT_KIND[a.kind] || a.kind}: ${a.name ? `${a.name} ` : ''}(\`${a.id}\`)`));
+  lines.push('', 'Keep the company rules, update every file involved, and open a pull request for me to merge.');
+  return lines.join('\n');
+}
+export function setupTitle(request) {
+  const first = String(request).trim().split('\n')[0].replace(/\s+/g, ' ');
+  return `Change the setup: ${first.length > 60 ? `${first.slice(0, 59)}…` : first}`;
+}
 
 // ---- Workflows (company/workflows.json, checked against company/workflow-rules.json) ----
 // validateWorkflows mirrors validate() in Factory's scripts/workflows.py: keep the two in step.
 export const KIND_LABELS = { agents: 'Agents', chief: 'Chief of Staff', ceo: 'CEO', gate: 'Gate', workflow: 'Workflow' };
-export const GROUP_LABELS = { product: 'Product', video: 'Video', advisory: 'Advisory', custom: 'Custom' };
+export const GROUP_LABELS = { product: 'Product', video: 'Video', advisory: 'Advisory', company: 'Company', custom: 'Custom' };
 
 export function agentsOf(org) {
   const out = {};

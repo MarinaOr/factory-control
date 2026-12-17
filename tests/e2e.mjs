@@ -204,13 +204,16 @@ await step('silence a department and an agent, add an agent, save as one commit'
   await page.getByText('Unsaved changes to the organisation').waitFor();
   await page.screenshot({ path: join(SHOTS, 'organisation-unsaved.png'), fullPage: true });
   await page.getByRole('button', { name: 'Save', exact: true }).click();
-  await page.getByText('Organisation saved.', { exact: false }).waitFor();
+  await page.getByText('Sent to the team as', { exact: false }).waitFor(); // follows "Organisation saved."
   const org = JSON.parse(textAt('main', 'company/org.json'));
   const dept = id => org.departments.find(d => d.id === id);
   assert.equal(dept('marketing').active, false);
   assert.equal(org.departments.flatMap(d => d.members).find(m => m.id === 'developer').active, false);
   assert.ok(dept('product').members.some(m => m.id === 'data-analyst'));
   assert.match(textAt('main', '.claude/agents/data-analyst.md'), /^---\nname: data-analyst\n/);
+  const ask = calls.findLast(c => c[0] === 'issue');
+  assert.equal(ask[1], "[factory] Change the setup: complete the new Data Analyst's instructions");
+  assert.match(ask[2], /\/change-setup[\s\S]*- Agent: Data Analyst \(`data-analyst`\)/);
   await page.locator('.card.off', { has: page.getByRole('heading', { name: 'Marketing' }) }).waitFor();
   await page.screenshot({ path: join(SHOTS, 'organisation.png'), fullPage: true });
 });
@@ -382,6 +385,42 @@ await step('send a command and reply in its thread', async () => {
   await page.getByRole('button', { name: 'Send reply' }).click();
   await page.getByText('@claude (b), no photos in the alpha.').waitFor();
   assert.deepEqual(calls.findLast(c => c[0] === 'comment'), ['comment', 3, '@claude (b), no photos in the alpha.']);
+});
+
+await step('ask Claude to change a workflow and the organisation', async () => {
+  await page.getByRole('link', { name: 'Workflows' }).click();
+  await page.locator('#wf-panel').getByRole('button', { name: 'Ask Claude…' }).waitFor();
+  const wfName = await page.locator('#wf-panel h3').first().textContent();
+  await page.locator('#wf-panel').getByRole('button', { name: 'Ask Claude…' }).click();
+  await page.getByRole('dialog').getByRole('heading', { name: `Ask Claude to change “${wfName}”` }).waitFor();
+  await page.getByRole('dialog').getByRole('button', { name: 'Send to Claude' }).click();
+  await page.getByText('Describe the change first.').waitFor();
+  await page.locator('#ask-text').fill('Have the compliance officer review every story that touches personal data.');
+  await page.screenshot({ path: join(SHOTS, 'ask-claude.png') });
+  await page.getByRole('dialog').getByRole('button', { name: 'Send to Claude' }).click();
+  await page.getByRole('heading', { name: 'Change the setup: Have the compliance officer review every story that touches…' }).waitFor();
+  const [, title, body] = calls.findLast(c => c[0] === 'issue');
+  assert.equal(title, '[factory] Change the setup: Have the compliance officer review every story that touches…');
+  assert.match(body, /^Run the `\/change-setup` skill/);
+  assert.match(body, /> Have the compliance officer review every story that touches personal data\./);
+  assert.match(body, /- Workflow: /);
+
+  await page.getByRole('link', { name: 'Organisation' }).click();
+  await page.getByRole('switch', { name: 'Developer active', exact: true }).click();
+  await page.getByRole('button', { name: 'Ask Claude', exact: true }).click();
+  await page.getByText('Save or discard your changes first').waitFor();
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.getByRole('button', { name: 'Ask Claude', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: /Split the developer/ }).click();
+  assert.equal(await page.locator('#ask-text').inputValue(), 'Split the developer into a frontend developer and a backend developer');
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+
+  await page.getByRole('link', { name: 'Team' }).click();
+  await page.locator('#t-cmd').selectOption('setup');
+  await page.locator('#t-text').fill('Add a Legal team that checks contracts before each release');
+  await page.getByRole('button', { name: 'Send to the team' }).click();
+  await page.getByRole('heading', { name: 'Change the setup: Add a Legal team that checks contracts before each release' }).waitFor();
+  assert.match(calls.findLast(c => c[0] === 'issue')[2], /\/change-setup[\s\S]*> Add a Legal team/);
 });
 
 await step('phone layout', async () => {

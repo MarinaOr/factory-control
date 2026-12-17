@@ -2,7 +2,7 @@ import { GitHub, GitHubError } from './github.js';
 import {
   PRODUCT_PHASES, VIDEO_STAGES, PRODUCT_TYPES, AGENT_TOOLS, COMMANDS, SLUG_RE, RING_BY_STAGE,
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
-  waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known, connectionProblem,
+  waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf
 } from './model.js';
 
@@ -64,7 +64,7 @@ async function pool(items, n, fn) {
 // ---------- state ----------
 const state = {
   cfg: loadCfg(), gh: null, data: null, loading: null,
-  org: null, orgDirty: false, newFiles: {}, typeFilter: 'all',
+  org: null, orgDirty: false, newFiles: {}, orgAsks: [], typeFilter: 'all',
   wf: null, wfDirty: false, wfSel: 'product', wfEdit: false, wfAgent: 'developer', wfErrors: []
 };
 
@@ -144,7 +144,7 @@ async function refresh(force = false) {
   state.loading = load();
   try {
     state.data = await state.loading;
-    state.org = clone(state.data.org); state.orgDirty = false; state.newFiles = {};
+    state.org = clone(state.data.org); state.orgDirty = false; state.newFiles = {}; state.orgAsks = [];
     state.wf = state.data.workflows && clone(state.data.workflows); state.wfDirty = false; state.wfErrors = [];
   } catch (e) { $('sync').textContent = 'Not connected'; toast(errText(e), true); state.data = null; }
   state.loading = null;
@@ -271,9 +271,10 @@ function viewOrganisation() {
     el('div', { class: 'spread' },
       el('h1', {}, 'Organisation'),
       el('div', { class: 'row' },
+        el('button', { class: 'ghost', type: 'button', onclick: () => askClaudeDialog({ heading: 'Ask Claude to change the organisation', examples: ASK_EXAMPLES.organisation, dirty: state.orgDirty }) }, 'Ask Claude'),
         el('button', { class: 'ghost', type: 'button', onclick: () => addDepartmentDialog(changed) }, 'Add department'),
         el('button', { type: 'button', onclick: () => addAgentDialog(changed) }, 'Add agent'))),
-    el('p', { class: 'muted', style: 'margin:8px 0 20px;max-width:70ch' }, 'Switch agents or whole departments on and off, edit roles, move or add staff. Changes are saved to company/org.json together when you press Save. A silenced agent is blocked from running.'),
+    el('p', { class: 'muted', style: 'margin:8px 0 20px;max-width:70ch' }, 'Switch agents or whole departments on and off, edit roles, move or add staff. Changes are saved to company/org.json together when you press Save. A silenced agent is blocked from running. For anything bigger, such as a new team with its own way of working, use Ask Claude: describe it in plain words and Claude prepares it as a pull request for you.'),
     exec ? el('div', { class: 'card', style: 'margin-bottom:16px' },
       el('h3', {}, exec.name), ...exec.members.map(m => el('div', {}, el('b', {}, m.title), el('div', { class: 'muted small' }, m.role)))) : null,
     el('div', { class: 'grid' }, depts.map(dep => {
@@ -289,13 +290,15 @@ function viewOrganisation() {
           el('div', { class: 'role' }, m.role),
           el('div', { class: 'row', style: 'grid-column:1/-1' },
             el('button', { class: 'ghost small', type: 'button', onclick: () => editMemberDialog(dep, m, changed) }, 'Edit'),
-            el('span', { class: 'muted small' }, m.id))))
+            el('span', { class: 'muted small' }, m.id)))),
+        el('div', { class: 'row', style: 'margin-top:10px' }, el('button', { class: 'linkish small', type: 'button',
+          onclick: () => askClaudeDialog({ heading: `Ask Claude about ${dep.name}`, about: [{ kind: 'department', id: dep.id, name: dep.name }], examples: ASK_EXAMPLES.department(dep), dirty: state.orgDirty }) }, 'Ask Claude to change this department'))
       );
     })),
     state.orgDirty ? el('div', { class: 'unsaved' },
       el('span', {}, 'Unsaved changes to the organisation'),
       el('div', { class: 'row' },
-        el('button', { class: 'ghost small', type: 'button', style: 'color:inherit', onclick: () => { state.org = clone(d.org); state.orgDirty = false; state.newFiles = {}; route(); } }, 'Discard'),
+        el('button', { class: 'ghost small', type: 'button', style: 'color:inherit', onclick: () => { state.org = clone(d.org); state.orgDirty = false; state.newFiles = {}; state.orgAsks = []; route(); } }, 'Discard'),
         el('button', { class: 'small', type: 'button', onclick: e => saveOrg(e.currentTarget) }, 'Save'))) : null);
 }
 
@@ -317,6 +320,10 @@ async function saveOrg(button) {
     const files = { 'company/org.json': JSON.stringify(state.org, null, 2) + '\n', ...state.newFiles };
     await state.gh.commit('main', files, 'chore(company): CEO updates the organisation (Factory Control)');
     toast('Organisation saved. The dashboard refreshes on GitHub in a minute.');
+    const asks = state.orgAsks; state.orgAsks = [];
+    try {
+      for (const a of asks) await postCommand(`[factory] ${setupTitle(a.title || a.request)}`, setupRequest(a.request, a.about));
+    } catch (e) { toast(`Saved, but the request to Claude wasn't sent (${errText(e)}). Use Ask Claude to send it again.`, true); }
     return true;
   });
   if (!ok) return;
@@ -338,8 +345,11 @@ function editMemberDialog(dep, m, changed) {
   openDialog(close => [
     el('h2', {}, `Edit ${m.title}`),
     el('label', {}, 'Title', title), el('label', {}, 'Role (one line shown on the dashboard)', role), el('label', {}, 'Department', move),
-    el('p', { class: 'muted small' }, `The agent's full instructions are in .claude/agents/${m.id}.md; change those through the team ("Team" tab).`),
+    el('p', { class: 'muted small' }, `The agent's full instructions are in .claude/agents/${m.id}.md. To change what it does or how, ask Claude.`),
     el('div', { class: 'row end' },
+      el('button', { class: 'ghost small', type: 'button', onclick: () => {
+        close(); askClaudeDialog({ heading: `Ask Claude about ${m.title}`, about: [{ kind: 'agent', id: m.id, name: m.title }], examples: ASK_EXAMPLES.agent(m), dirty: state.orgDirty });
+      } }, 'Ask Claude…'),
       el('button', { class: 'danger small', type: 'button', onclick: () => {
         if (!window.confirm(`Remove ${m.title} from the company? Its file .claude/agents/${m.id}.md is deleted too.`)) return;
         state.org = removeMember(state.org, m.id); state.newFiles[`.claude/agents/${m.id}.md`] = null; close(); changed();
@@ -356,15 +366,20 @@ function editMemberDialog(dep, m, changed) {
 function addDepartmentDialog(changed) {
   const id = el('input', { id: 'd-id', placeholder: 'e.g. legal' }), name = el('input', { id: 'd-name', placeholder: 'e.g. Legal' });
   const mission = el('textarea', { id: 'd-mission', placeholder: 'What this department is for' });
+  const design = el('input', { type: 'checkbox', id: 'd-design' }); design.checked = true;
   openDialog(close => [
     el('h2', {}, 'Add a department'),
     el('label', {}, 'Name', name), el('label', {}, 'Short id (lowercase, dashes)', id), el('label', {}, 'Mission', mission),
-    el('p', { class: 'muted small' }, 'A department needs at least one agent before it does anything: add one next.'),
+    el('label', { class: 'check' }, design, 'After saving, ask Claude to design its team: the agents it needs, their instructions, and where it joins the workflows'),
+    el('p', { class: 'muted small' }, 'Without that, a department needs at least one agent before it does anything: add one next.'),
     el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
       el('button', { type: 'button', onclick: () => {
         const did = id.value.trim() || name.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
         if (!SLUG_RE.test(did) || state.org.departments.some(x => x.id === did)) { toast('Choose a new id: lowercase letters, digits and dashes.', true); return; }
-        state.org.departments.push({ id: did, name: name.value.trim() || did, mission: mission.value.trim(), members: [] });
+        const dname = name.value.trim() || did;
+        state.org.departments.push({ id: did, name: dname, mission: mission.value.trim(), members: [] });
+        if (design.checked) state.orgAsks.push({ title: `design the new ${dname} department`, about: [{ kind: 'department', id: did, name: dname }],
+          request: `I added the department ${dname}${mission.value.trim() ? ` (mission: ${mission.value.trim().replace(/\s+/g, ' ')})` : ''}. Design its team: the agents it needs with full instructions, the skills or workflows it needs, and where it joins the existing workflows.` });
         close(); changed();
       } }, 'Add'))
   ]);
@@ -379,6 +394,7 @@ function addAgentDialog(changed) {
     desc: el('textarea', { id: 'a-desc', placeholder: 'When the Chief of Staff should use this agent, and what for' }),
     instructions: el('textarea', { id: 'a-instr', placeholder: 'Optional: full instructions. Leave empty for a starting template the team can refine.' })
   };
+  const refine = el('input', { type: 'checkbox', id: 'a-refine' }); refine.checked = true;
   const tools = AGENT_TOOLS.map(t => { const c = el('input', { type: 'checkbox', value: t }); c.checked = ['Read', 'Grep', 'Glob', 'Write', 'Edit'].includes(t); return el('label', { class: 'check' }, c, t); });
   f.title.addEventListener('input', () => { if (!f.id.dataset.touched) f.id.value = f.title.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''); });
   f.id.addEventListener('input', () => { f.id.dataset.touched = '1'; });
@@ -388,6 +404,7 @@ function addAgentDialog(changed) {
     el('label', {}, 'Role', f.role), el('label', {}, 'When to use it', f.desc),
     el('div', {}, el('span', { class: 'muted small' }, 'Tools it may use'), el('div', { class: 'row' }, tools)),
     el('label', {}, 'Instructions', f.instructions),
+    el('label', { class: 'check' }, refine, 'After saving, ask Claude to complete its instructions and fit it into the workflows'),
     el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
       el('button', { type: 'button', onclick: () => {
         const aid = f.id.value.trim(), all = state.org.departments.flatMap(x => x.members.map(m => m.id));
@@ -399,8 +416,47 @@ function addAgentDialog(changed) {
           id: aid, title: f.title.value.trim(), description: f.desc.value, department: dep.name, mission: dep.mission,
           tools: tools.map(l => l.querySelector('input')).filter(c => c.checked).map(c => c.value), instructions: f.instructions.value
         });
+        if (refine.checked) state.orgAsks.push({ title: `complete the new ${f.title.value.trim()}'s instructions`, about: [{ kind: 'agent', id: aid, name: f.title.value.trim() }],
+          request: `I added the agent ${f.title.value.trim()} to ${dep.name}. Complete its instructions in .claude/agents/${aid}.md in the style of the other agents, check its tools, and add it to the workflows where it belongs.` });
         close(); changed();
       } }, 'Add'))
+  ]);
+}
+
+// ---------- Ask Claude (setup changes in plain words, made as a pull request) ----------
+const ASK_EXAMPLES = {
+  organisation: [
+    'Add a Legal team with a contracts reviewer who checks terms of service and privacy texts before each release',
+    'Split the developer into a frontend developer and a backend developer',
+    'Run the market analyst and the tools scout on a smaller model to save costs'
+  ],
+  department: dep => [`Add a role to ${dep.name} that …`, `Merge two roles in ${dep.name} into one`, `Change what ${dep.name} is responsible for: …`],
+  agent: m => [`Write full instructions for the ${m.title} in the style of the other agents`, `The ${m.title} should also …`, `Move the ${m.title}'s work on … to another role`],
+  workflows: [
+    'Add a weekly video workflow: every Monday the content strategist picks 3 topics, the scriptwriter writes them and the brand reviewer checks them',
+    'Have the compliance officer review every story that touches personal data, after the code review'
+  ],
+  workflow: w => [`In “${w.name}”, add a step where … reviews … before …`, `In “${w.name}”, let … and … work at the same time`]
+};
+
+function askClaudeDialog({ heading, about = [], examples = [], dirty = false }) {
+  if (dirty) { toast('Save or discard your changes first, so Claude starts from what you see.', true); return; }
+  const text = el('textarea', { id: 'ask-text', style: 'min-height:140px', placeholder: 'Describe the change in plain words' });
+  openDialog(close => [
+    el('h2', {}, heading),
+    el('p', { class: 'muted small' }, 'Claude, as your Chief of Staff, designs the change with the org designer, keeps the company rules, updates every file involved (roles, instructions, workflows, skills) and opens a pull request for you to merge. Its questions come back in the conversation.'),
+    about.length ? el('p', { class: 'small' }, el('b', {}, 'About: '), about.map(a => a.name || a.id).join(', ')) : null,
+    el('label', {}, 'What should change?', text),
+    examples.length ? el('div', {}, el('span', { class: 'muted small' }, 'Examples: tap one to start from it'),
+      el('ul', { class: 'plain', style: 'margin-top:6px' }, examples.map(x => el('li', {}, el('button', { class: 'linkish small', type: 'button', style: 'text-align:left',
+        onclick: () => { text.value = x; text.focus(); } }, x))))) : null,
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: async e => {
+        const request = text.value.trim();
+        if (!request) { toast('Describe the change first.', true); return; }
+        const issue = await sendCommand(`[factory] ${setupTitle(request)}`, setupRequest(request, about), e.currentTarget);
+        if (issue) { close(); location.hash = `#thread-${issue.number}`; }
+      } }, 'Send to Claude'))
   ]);
 }
 
@@ -562,7 +618,7 @@ function viewTeam() {
     pLabel.hidden = !c.needs.includes('product'); vLabel.hidden = !c.needs.includes('video'); gLabel.hidden = !c.needs.includes('gate');
     wLabel.hidden = !c.needs.includes('workflow');
     text.value = c.text({ product: product.value, video: video.value, gate: gate.value, workflow: workflow.value });
-    text.placeholder = 'Write your instruction to the Chief of Staff';
+    text.placeholder = c.wrap ? 'Describe the change in plain words, e.g. “Add a Legal team that checks contracts before each release”' : 'Write your instruction to the Chief of Staff';
   };
   [cmd, product, video, gate, workflow].forEach(x => x.addEventListener('change', sync));
   sync();
@@ -573,6 +629,11 @@ function viewTeam() {
       el('div', { class: 'row end' }, el('button', { type: 'button', onclick: async e => {
         if (!text.value.trim()) { toast('Write an instruction first.', true); return; }
         const c = COMMANDS.find(x => x.id === cmd.value);
+        if (c.wrap) {
+          const issue = await sendCommand(`[factory] ${setupTitle(text.value)}`, setupRequest(text.value), e.currentTarget);
+          if (issue) location.hash = `#thread-${issue.number}`;
+          return;
+        }
         const title = c.id === 'free' ? text.value.trim().split('\n')[0].slice(0, 70) : `${c.label}${c.needs.includes('product') ? ` · ${product.value}` : ''}${c.needs.includes('video') ? ` · ${video.value}` : ''}${c.needs.includes('workflow') ? ` · ${workflow.value}` : ''}`;
         const issue = await sendCommand(`[factory] ${title}`, text.value.trim(), e.currentTarget);
         if (issue) location.hash = `#thread-${issue.number}`;
@@ -698,10 +759,11 @@ function viewWorkflows() {
   return el('div', {},
     el('div', { class: 'spread' }, el('h1', {}, 'Workflows'),
       el('div', { class: 'row' },
+        el('button', { class: 'ghost', type: 'button', onclick: () => askClaudeDialog({ heading: 'Ask Claude to change how the company works', examples: ASK_EXAMPLES.workflows, dirty: state.wfDirty }) }, 'Ask Claude'),
         state.wfEdit ? el('button', { class: 'ghost', type: 'button', onclick: newWorkflowDialog }, 'New workflow') : null,
         el('button', { class: state.wfEdit ? '' : 'ghost', type: 'button', 'aria-pressed': String(state.wfEdit),
           onclick: () => { state.wfEdit = !state.wfEdit; route(); } }, state.wfEdit ? 'Done editing' : 'Edit workflows'))),
-    el('p', { class: 'muted', style: 'margin:8px 0 0;max-width:72ch' }, 'Who does what, in which order and when. The Chief of Staff follows these workflows; you can change them here. Rules that protect the company (gates, tests before code, at most 3 rounds) are checked before you save.'),
+    el('p', { class: 'muted', style: 'margin:8px 0 0;max-width:72ch' }, 'Who does what, in which order and when. The Chief of Staff follows these workflows; you can change them here, or describe a change to Claude (Ask Claude), who also updates the instructions behind it. Rules that protect the company (gates, tests before code, at most 3 rounds) are checked before you save.'),
     el('section', { class: 'section' }, el('h2', {}, 'How the company works'), architecture(d)),
     el('section', { class: 'section', id: 'wf-panel' }, el('h2', {}, 'Workflows'), workflowPicker(wfs), w ? workflowPanel(w) : null),
     el('section', { class: 'section' }, el('h2', {}, 'Who works with whom'), whoWorksWithWhom()),
@@ -772,6 +834,8 @@ function workflowPanel(w) {
     el('div', { class: 'spread' }, el('h3', {}, w.name),
       el('div', { class: 'row' },
         state.wfEdit ? el('button', { class: 'ghost small', type: 'button', onclick: () => workflowSettingsDialog(w) }, 'Workflow settings') : null,
+        el('button', { class: 'ghost small', type: 'button', onclick: () => askClaudeDialog({ heading: `Ask Claude to change “${w.name}”`,
+          about: [{ kind: 'workflow', id: w.id, name: w.name }], examples: ASK_EXAMPLES.workflow(w), dirty: state.wfDirty }) }, 'Ask Claude…'),
         el('button', { class: 'small', type: 'button', onclick: () => runWorkflowDialog(w) }, 'Run…'))),
     w.summary ? el('p', {}, w.summary) : null,
     el('p', { class: 'muted small' }, el('b', {}, 'When: '), w.trigger || 'when you run it',
