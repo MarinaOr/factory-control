@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import {
   field, known, parseStatus, storyStatus, pickNewest, companyStage, currentMode, isMemberActive, phaseOf, waitingGate,
-  parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, COMMANDS, SLUG_RE,
-  validateWorkflows, lanesFor, interactions, stepGroups, uniqueId, moveItem, callersOf, requiredRule
+  parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, COMMANDS, SLUG_RE, setupRequest, setupTitle,
+  validateWorkflows, connectionProblem, lanesFor, interactions, stepGroups, uniqueId, moveItem, callersOf, requiredRule
 } from '../js/model.js';
 
 const FACTORY = process.env.FACTORY_DIR || '../factory';
@@ -230,4 +230,31 @@ test('the run-a-workflow command names the skill and the subject', () => {
   const c = COMMANDS.find(x => x.id === 'workflow');
   assert.equal(c.text({ workflow: 'weekly-video', subject: 'pureskin', notes: '' }),
     'Run the `/workflow` skill (.claude/skills/workflow/SKILL.md) for workflow `weekly-video` on `pureskin`.');
+});
+
+test('connection fields are explained before calling GitHub', () => {
+  assert.match(connectionProblem({ owner: '', repo: 'Factory', token: 'github_pat_x' }), /Fill in Owner/);
+  assert.match(connectionProblem({ owner: 'https://github.com/MarinaOr', repo: 'Factory', token: 'github_pat_x' }), /not a link/);
+  assert.match(connectionProblem({ owner: 'MarinaOr', repo: '', token: 'github_pat_x' }), /Repository/);
+  assert.match(connectionProblem({ owner: 'MarinaOr', repo: 'Factory', token: '' }), /Paste your GitHub token/);
+  assert.match(connectionProblem({ owner: 'MarinaOr', repo: 'Factory', token: 'sk-ant-oat01-abc' }), /Claude token/);
+  assert.match(connectionProblem({ owner: 'MarinaOr', repo: 'Factory', token: 'github_pat_a b' }), /space or line break/);
+  assert.equal(connectionProblem({ owner: 'MarinaOr', repo: 'Factory', token: 'github_pat_abc' }), '');
+});
+
+test('Ask Claude wraps a plain-words request for the /change-setup skill', () => {
+  const body = setupRequest('Add a Legal team\nthat checks contracts', [{ kind: 'department', id: 'legal', name: 'Legal' }]);
+  assert.match(body, /^Run the `\/change-setup` skill \(\.claude\/skills\/change-setup\/SKILL\.md\)/);
+  assert.match(body, /\n> Add a Legal team\n> that checks contracts\n/);
+  assert.match(body, /- Department: Legal \(`legal`\)/);
+  assert.match(body, /open a pull request for me to merge/);
+  assert.doesNotMatch(setupRequest('x'), /It is about/);
+  assert.equal(setupTitle('  Split the developer\nmore'), 'Change the setup: Split the developer');
+  assert.equal(setupTitle('a'.repeat(80)).length, 'Change the setup: '.length + 60);
+  assert.ok(COMMANDS.find(c => c.id === 'setup').wrap);
+});
+
+test('the /change-setup skill exists in Factory', { skip: !existsSync(`${FACTORY}/.claude/skills`) }, () => {
+  const [, path] = /\((\.claude\/skills\/[^)]+)\)/.exec(setupRequest('x'));
+  assert.ok(existsSync(`${FACTORY}/${path}`), path);
 });

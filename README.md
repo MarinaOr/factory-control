@@ -12,6 +12,8 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
   - Rules that protect the company (gates, tests before code, separation of duties, at most 3 rounds) come from Factory's
     `company/workflow-rules.json` and are checked before saving.
 - **Projects**: products grouped by type, read from every working branch so you also see products still in progress, plus videos. You can create a new product or video from the company templates.
+- **Ask Claude**: describe a change to teams, roles, interactions or workflows in plain words (Organisation, Workflows or Team). The Chief of Staff makes it with Factory's `/change-setup` skill, keeps the company rules, and opens a pull request for you to merge.
+- **Documents, readable**: open a product to see its requirements at a glance (the PRD's summary and every story with its acceptance criteria) and every document the team wrote, grouped as requirements, market, design and architecture, quality, and status and decisions, each rendered as a page rather than Markdown. Main documents that are still the template say "Not written yet". Videos show their brief, script and storyboard; Projects → Company documents shows proposals, growth and finance reports and the playbooks. Documents are read from the branch where the team is working.
 - **Team**: send a command to the Chief of Staff and answer its questions in a thread.
 
 The app contains **no data and no keys**. It talks straight from your device to the GitHub API with a token that stays on

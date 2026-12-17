@@ -52,6 +52,13 @@ branchFrom('main', 'main', { ...product('pureskin', 'Skin care tracker', 'discov
   'company/proposals.md': textAt('main', 'company/proposals.md').trimEnd() + '\n\n## P-001 · finance · Keep CI on the free tier\n- Status: pending\n- Proposed by: finance-controller · 2026-12-12\n- Proposal: stay within 2,000 free minutes\n- Decision: _CEO, YYYY-MM-DD, and any conditions_\n' }, 'seed products');
 { const s = textAt('main', 'studio/launch-teaser/status.md').replace('- **Stage:** brief', '- **Stage:** awaiting-approval'); branchFrom('main', 'main', { 'studio/launch-teaser/status.md': s }, 'video'); }
 branchFrom('main', 'claude/kind-ritchie', product('pureskin', 'Skin care tracker', 'plan', 'mobile app', ['done', 'ready', 'draft']), 'pureskin plan');
+// The live PureSkin copy has a written PRD and stories, as the product owner and project manager would leave them.
+branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', {
+  'apps/pureskin/docs/prd.md': textAt('claude/kind-ritchie', 'apps/pureskin/docs/prd.md')
+    .replace(/## Summary\n[^\n]*\n/, '## Summary\nPureSkin helps people with **sensitive skin** track products and reactions. Must scope: a product diary and a reaction log. See [the market](market.md) and [requirements](#5-functional-requirements).\n')
+    .replace('| FR-1 | The system shall … | E1 | Must |', '| FR-1 | The user can log a product with its ingredients | E1 | Must |\n| FR-2 | The user can record a skin reaction <script>window.__pwned = 1</script> | E1 | Must |'),
+  'apps/pureskin/docs/stories/STORY-001.md': '# STORY-001: Log a product\n\n- **Status:** done\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty diary, when I add "Calm Cream", then it is listed with today\'s date.\n- **AC-001-2:** Given a product, when I add ingredients, then they are saved.\n'
+}, 'pureskin prd');
 branchFrom('main', 'app/recipe-planner', product('recipe-planner', 'Plan weekly meals from what is in the fridge', 'awaiting-G1', 'web app'), 'recipe');
 branchFrom('main', 'feature/ignored', { 'apps/ghost/docs/status.md': '- **Stage:** build\n' }, 'not scanned');
 
@@ -155,6 +162,9 @@ await page.goto(URL0);
 await step('first run asks to connect', async () => {
   await page.getByRole('heading', { name: 'Connect your company' }).waitFor();
   await page.getByRole('button', { name: 'Open Settings' }).click();
+  await page.locator('#s-token').fill('github_pat_TEST');
+  await page.getByRole('button', { name: 'Save and test' }).click(); // owner left empty, as a CEO once did
+  await page.getByText('Fill in Owner: your GitHub user name').waitFor();
   await page.locator('#s-owner').fill('o');
   await page.locator('#s-token').fill('github_pat_TEST');
   await page.getByRole('button', { name: 'Save and test' }).click();
@@ -189,6 +199,39 @@ await step('projects grouped by type, newest copy of each product', async () => 
   await page.screenshot({ path: join(SHOTS, 'projects.png'), fullPage: true });
 });
 
+await step('read the requirements and the documents', async () => {
+  const card = page.locator('.card', { has: page.getByRole('heading', { name: 'PureSkin' }) });
+  await card.getByRole('link', { name: 'Requirements and documents' }).click();
+  await page.getByRole('heading', { name: 'PureSkin', level: 1 }).waitFor();
+  await page.locator('.card .md').getByText('helps people with sensitive skin', { exact: false }).waitFor();
+  await page.getByText('Stories (3)').waitFor();
+  await page.getByText('AC-001-1', { exact: true }).waitFor({ state: 'attached' });
+  await page.locator('details.story', { hasText: 'Log a product' }).locator('summary').click();
+  await page.getByText('then it is listed with today\'s date.', { exact: false }).waitFor();
+  const market = page.locator('a.docrow', { hasText: 'docs/market.md' });
+  await market.getByText('Not written yet').waitFor();
+  await page.screenshot({ path: join(SHOTS, 'product.png'), fullPage: true });
+  await page.getByRole('link', { name: 'Read the full PRD' }).click();
+  await page.getByRole('cell', { name: 'The user can log a product with its ingredients' }).waitFor();
+  await page.getByText('<script>window.__pwned = 1</script>', { exact: false }).waitFor();
+  assert.equal(await page.evaluate(() => window.__pwned), undefined);
+  assert.match(page.url(), /#doc\?b=claude%2Fkind-ritchie&p=apps%2Fpureskin%2Fdocs%2Fprd\.md$/);
+  await page.screenshot({ path: join(SHOTS, 'doc.png'), fullPage: true });
+  await page.locator('.md').getByRole('link', { name: 'the market' }).click();
+  await page.waitForURL(/p=apps%2Fpureskin%2Fdocs%2Fmarket\.md/);
+  await page.getByText('apps/pureskin/docs/market.md · branch claude/kind-ritchie', { exact: false }).waitFor();
+  await page.getByRole('link', { name: '← PureSkin' }).click();
+  await page.getByText('Requirements at a glance').waitFor();
+  await page.getByRole('link', { name: '← Projects' }).click();
+  await page.getByRole('link', { name: 'Brief, script and storyboard' }).click();
+  await page.locator('a.docrow', { hasText: 'brief.md' }).waitFor();
+  await page.getByRole('link', { name: '← Projects' }).click();
+  await page.getByRole('link', { name: /Proposals, growth and finance reports/ }).click();
+  await page.getByRole('heading', { name: 'Decisions for you' }).waitFor();
+  await page.locator('a.docrow', { hasText: 'company/proposals.md' }).click();
+  await page.getByText('Keep CI on the free tier', { exact: false }).first().waitFor();
+});
+
 await step('silence a department and an agent, add an agent, save as one commit', async () => {
   await page.getByRole('link', { name: 'Organisation' }).click();
   await page.getByRole('switch', { name: 'Department Marketing active', exact: true }).click();
@@ -201,13 +244,16 @@ await step('silence a department and an agent, add an agent, save as one commit'
   await page.getByText('Unsaved changes to the organisation').waitFor();
   await page.screenshot({ path: join(SHOTS, 'organisation-unsaved.png'), fullPage: true });
   await page.getByRole('button', { name: 'Save', exact: true }).click();
-  await page.getByText('Organisation saved.', { exact: false }).waitFor();
+  await page.getByText('Sent to the team as', { exact: false }).waitFor(); // follows "Organisation saved."
   const org = JSON.parse(textAt('main', 'company/org.json'));
   const dept = id => org.departments.find(d => d.id === id);
   assert.equal(dept('marketing').active, false);
   assert.equal(org.departments.flatMap(d => d.members).find(m => m.id === 'developer').active, false);
   assert.ok(dept('product').members.some(m => m.id === 'data-analyst'));
   assert.match(textAt('main', '.claude/agents/data-analyst.md'), /^---\nname: data-analyst\n/);
+  const ask = calls.findLast(c => c[0] === 'issue');
+  assert.equal(ask[1], "[factory] Change the setup: complete the new Data Analyst's instructions");
+  assert.match(ask[2], /\/change-setup[\s\S]*- Agent: Data Analyst \(`data-analyst`\)/);
   await page.locator('.card.off', { has: page.getByRole('heading', { name: 'Marketing' }) }).waitFor();
   await page.screenshot({ path: join(SHOTS, 'organisation.png'), fullPage: true });
 });
@@ -379,6 +425,42 @@ await step('send a command and reply in its thread', async () => {
   await page.getByRole('button', { name: 'Send reply' }).click();
   await page.getByText('@claude (b), no photos in the alpha.').waitFor();
   assert.deepEqual(calls.findLast(c => c[0] === 'comment'), ['comment', 3, '@claude (b), no photos in the alpha.']);
+});
+
+await step('ask Claude to change a workflow and the organisation', async () => {
+  await page.getByRole('link', { name: 'Workflows' }).click();
+  await page.locator('#wf-panel').getByRole('button', { name: 'Ask Claude…' }).waitFor();
+  const wfName = await page.locator('#wf-panel h3').first().textContent();
+  await page.locator('#wf-panel').getByRole('button', { name: 'Ask Claude…' }).click();
+  await page.getByRole('dialog').getByRole('heading', { name: `Ask Claude to change “${wfName}”` }).waitFor();
+  await page.getByRole('dialog').getByRole('button', { name: 'Send to Claude' }).click();
+  await page.getByText('Describe the change first.').waitFor();
+  await page.locator('#ask-text').fill('Have the compliance officer review every story that touches personal data.');
+  await page.screenshot({ path: join(SHOTS, 'ask-claude.png') });
+  await page.getByRole('dialog').getByRole('button', { name: 'Send to Claude' }).click();
+  await page.getByRole('heading', { name: 'Change the setup: Have the compliance officer review every story that touches…' }).waitFor();
+  const [, title, body] = calls.findLast(c => c[0] === 'issue');
+  assert.equal(title, '[factory] Change the setup: Have the compliance officer review every story that touches…');
+  assert.match(body, /^Run the `\/change-setup` skill/);
+  assert.match(body, /> Have the compliance officer review every story that touches personal data\./);
+  assert.match(body, /- Workflow: /);
+
+  await page.getByRole('link', { name: 'Organisation' }).click();
+  await page.getByRole('switch', { name: 'Developer active', exact: true }).click();
+  await page.getByRole('button', { name: 'Ask Claude', exact: true }).click();
+  await page.getByText('Save or discard your changes first').waitFor();
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.getByRole('button', { name: 'Ask Claude', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: /Split the developer/ }).click();
+  assert.equal(await page.locator('#ask-text').inputValue(), 'Split the developer into a frontend developer and a backend developer');
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+
+  await page.getByRole('link', { name: 'Team' }).click();
+  await page.locator('#t-cmd').selectOption('setup');
+  await page.locator('#t-text').fill('Add a Legal team that checks contracts before each release');
+  await page.getByRole('button', { name: 'Send to the team' }).click();
+  await page.getByRole('heading', { name: 'Change the setup: Add a Legal team that checks contracts before each release' }).waitFor();
+  assert.match(calls.findLast(c => c[0] === 'issue')[2], /\/change-setup[\s\S]*> Add a Legal team/);
 });
 
 await step('phone layout', async () => {
