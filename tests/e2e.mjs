@@ -57,6 +57,8 @@ branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', {
   'apps/pureskin/docs/prd.md': textAt('claude/kind-ritchie', 'apps/pureskin/docs/prd.md')
     .replace(/## Summary\n[^\n]*\n/, '## Summary\nPureSkin helps people with **sensitive skin** track products and reactions. Must scope: a product diary and a reaction log. See [the market](market.md) and [requirements](#5-functional-requirements).\n')
     .replace('| FR-1 | The system shall … | E1 | Must |', '| FR-1 | The user can log a product with its ingredients | E1 | Must |\n| FR-2 | The user can record a skin reaction <script>window.__pwned = 1</script> | E1 | Must |'),
+  'apps/pureskin/docs/open-questions.md': textAt('claude/kind-ritchie', 'apps/pureskin/docs/open-questions.md').trimEnd() +
+    '\n\n## Q-001 [blocking] Should the alpha include photos?\n(a) yes (b) no. Recommendation: (b).\n',
   'apps/pureskin/docs/stories/STORY-001.md': '# STORY-001: Log a product\n\n- **Status:** done\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty diary, when I add "Calm Cream", then it is listed with today\'s date.\n- **AC-001-2:** Given a product, when I add ingredients, then they are saved.\n'
 }, 'pureskin prd');
 branchFrom('main', 'app/recipe-planner', product('recipe-planner', 'Plan weekly meals from what is in the fridge', 'awaiting-G1', 'web app'), 'recipe');
@@ -168,6 +170,7 @@ await step('first run asks to connect', async () => {
   await page.locator('#s-owner').fill('o');
   await page.locator('#s-token').fill('github_pat_TEST');
   await page.getByRole('button', { name: 'Save and test' }).click();
+  await page.getByText('Connected to o/Factory as ceo.').waitFor(); // replaces the earlier warning
   await page.getByText('Command workflow installed.').waitFor();
   await page.getByText('Factory company files found.').waitFor();
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('factory-control:config')).login), 'ceo');
@@ -232,6 +235,41 @@ await step('read the requirements and the documents', async () => {
   await page.getByText('Keep CI on the free tier', { exact: false }).first().waitFor();
 });
 
+await step('portfolio, product cockpit and department board', async () => {
+  await page.getByRole('link', { name: 'Overview' }).click();
+  await page.getByRole('heading', { name: 'Your software' }).waitFor();
+  const pure = page.locator('a.prow', { hasText: 'PureSkin' }), recipe = page.locator('a.prow', { hasText: 'Recipe Planner' });
+  await pure.getByText('Needs you').waitFor();
+  await recipe.getByText('Waiting for you: approve gate G1').waitFor();
+  await page.screenshot({ path: join(SHOTS, 'portfolio.png'), fullPage: true });
+  await pure.click();
+  await page.locator('.nowcard').getByText('answer 1 open question (1 blocking)', { exact: false }).first().waitFor();
+  const product = page.locator('.card.dept', { has: page.getByRole('heading', { name: 'Product', exact: true }) });
+  await product.getByText('Done so far').waitFor();
+  await product.locator('a.doc-chip', { hasText: 'prd.md' }).waitFor();
+  assert.match(await product.locator('a.doc-chip', { hasText: 'prd.md' }).getAttribute('class'), /\bok\b/, 'the written PRD is marked written');
+  const marketing = page.locator('.card.dept', { has: page.getByRole('heading', { name: 'Marketing', exact: true }) });
+  assert.doesNotMatch(await marketing.locator('a.doc-chip', { hasText: 'market.md' }).first().getAttribute('class'), /\bok\b/, 'the template market.md is not written');
+  await page.locator('ol.timeline li.st-active').first().waitFor();
+  await page.screenshot({ path: join(SHOTS, 'cockpit.png'), fullPage: true });
+  await product.locator('a.doc-chip', { hasText: 'prd.md' }).click();
+  await page.getByRole('cell', { name: 'The user can log a product with its ingredients' }).waitFor();
+
+  await page.goto(URL0 + '#board');
+  const ceo = page.locator('.bcol', { has: page.getByRole('heading', { name: /You \(CEO\)/ }) });
+  await ceo.locator('a.bcard', { hasText: 'Approve gate G1' }).waitFor();
+  await ceo.locator('a.bcard', { hasText: 'Answer 1 open question (1 blocking)' }).waitFor();
+  await ceo.locator('a.bcard', { hasText: 'Approve the final cut' }).waitFor(); // the video awaits approval
+  await page.screenshot({ path: join(SHOTS, 'board.png'), fullPage: true });
+  await page.locator('#board-filter').selectOption('recipe-planner');
+  await ceo.locator('a.bcard', { hasText: 'Approve gate G1' }).waitFor();
+  assert.equal(await page.locator('a.bcard', { hasText: 'open question' }).count(), 0);
+  await page.locator('#board-next').check();
+  await page.locator('#board-filter').selectOption('all');
+  await page.locator('a.bcard .tstate', { hasText: 'Next' }).first().waitFor();
+  await page.locator('#board-next').uncheck();
+});
+
 await step('silence a department and an agent, add an agent, save as one commit', async () => {
   await page.getByRole('link', { name: 'Organisation' }).click();
   await page.getByRole('switch', { name: 'Department Marketing active', exact: true }).click();
@@ -283,8 +321,12 @@ await step('workflows: architecture, swimlanes and who works with whom', async (
 });
 
 await step('edit a workflow: change agents, add a step; rules block a bad change', async () => {
+  await page.getByText('How to read and change a workflow').click();
+  await page.getByText('Only you can approve it', { exact: false }).count();
+  await page.locator('details.guide').getByText('Nothing goes further until you say yes.').waitFor();
   await page.getByRole('button', { name: 'Edit workflows' }).click();
   const row = name => page.locator('.srow', { has: page.locator('.sname', { hasText: name }) });
+  await row('Draft the PRD and market view').getByText('Product Owner, Market Analyst and Pricing Strategist work on it at the same time', { exact: false }).waitFor();
   assert.ok(await row('Gate G1: PRD approved').getByRole('button', { name: 'Delete' }).isDisabled(), 'gates cannot be deleted');
   await row('Draft the PRD and market view').getByRole('button', { name: 'Edit' }).click();
   await page.getByRole('dialog').getByLabel('Pricing Strategist').uncheck();
@@ -293,6 +335,8 @@ await step('edit a workflow: change agents, add a step; rules block a bad change
   await page.locator('#st-name').fill('Quick UX sketch');
   await page.getByRole('dialog').getByLabel('UX Designer').check();
   await page.locator('#st-does').fill('Two screens to test the idea with the CEO.');
+  await page.locator('.previewbox').getByText('UX Designer does it: two screens to test the idea with the CEO.').waitFor();
+  assert.equal(await page.getByText('Which workflow runs here?').isVisible(), false, 'fields of other kinds of step stay hidden');
   await page.screenshot({ path: join(SHOTS, 'workflow-step-dialog.png') });
   await page.getByRole('dialog').getByRole('button', { name: 'Add step' }).click();
   await row('Quick UX sketch').waitFor();

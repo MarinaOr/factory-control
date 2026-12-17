@@ -44,8 +44,30 @@ export function parseStatus(text) {
   return {
     stage, gates, title, lastDate: dates.at(-1) || '',
     ring: field(text, 'Release ring'), owner: field(text, 'Owner session'), branch: field(text, 'Branch'),
-    idea: field(text, 'Idea'), platform: known(field(text, 'Platform')), product: known(field(text, 'Product'))
+    idea: field(text, 'Idea'), platform: known(field(text, 'Platform')), product: known(field(text, 'Product')),
+    ...currentStory(text), lastLog: lastLogEntry(text)
   };
+}
+
+// "## Current story" in a product's status.md: "STORY-004 (test baseline SHA: abc, build round: 2/3)", or "_none_".
+function currentStory(text) {
+  const sec = (/^##\s+Current story\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/m.exec(text) || [])[1] || '';
+  const id = (/\b(STORY-\d+)\b/.exec(sec) || [])[1] || '';
+  const round = /build round:\s*(\d+)\s*\/\s*(\d+)/i.exec(sec);
+  return { currentStory: id, round: id && round ? { n: +round[1], max: +round[2] } : null };
+}
+// The last line of "## Log": "- 2026-12-16 — G1 approved." → { date, text }.
+function lastLogEntry(text) {
+  const sec = (/^##\s+Log\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/m.exec(text) || [])[1] || '';
+  const lines = [...sec.matchAll(/^\s*[-*]\s+(\d{4}-\d{2}-\d{2})\s*[—–-]+\s*(.+?)\s*$/gm)];
+  const last = lines.at(-1);
+  return last ? { date: last[1], text: last[2] } : null;
+}
+
+// Open questions in open-questions.md (or a video's status.md): "## Q-007 [blocking] Who can delete a shared list?"
+export function openQuestions(text) {
+  return [...String(text || '').matchAll(/^#{2,3}\s+(Q-\d+)\s*(\[blocking\])?\s*(.*)$/gim)]
+    .map(([, id, blocking, title]) => ({ id, blocking: Boolean(blocking), title: title.trim() }));
 }
 
 export function storyStatus(text) {
@@ -196,7 +218,59 @@ export function setupTitle(request) {
 
 // ---- Workflows (company/workflows.json, checked against company/workflow-rules.json) ----
 // validateWorkflows mirrors validate() in Factory's scripts/workflows.py: keep the two in step.
-export const KIND_LABELS = { agents: 'Agents', chief: 'Chief of Staff', ceo: 'CEO', gate: 'Gate', workflow: 'Workflow' };
+export const KIND_LABELS = { agents: 'Team members do it', chief: 'Claude checks', ceo: 'You decide', gate: 'You approve (gate)', workflow: 'Another workflow' };
+// What each kind of step means, in plain words (the step editor's choices).
+export const KIND_HELP = {
+  agents: 'Team members do the work: pick who, and whether they work at the same time.',
+  chief: 'Claude, as your Chief of Staff, runs checks or records results. No team member is needed.',
+  ceo: 'You decide or do something here, for example answer questions or try the app. The team waits for you.',
+  gate: 'You approve a gate. Nothing goes further until you say yes.',
+  workflow: 'Another workflow runs here from start to finish, then this one continues.'
+};
+
+const andList = xs => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
+function fileName(p) {
+  const parts = p.split('/').filter(Boolean);
+  if (p.endsWith('/')) return `the ${parts.pop()} folder`;
+  const m = /<([^>]+)>/.exec(parts.at(-1));
+  if (!m) return parts.at(-1);
+  const folder = (parts.at(-2) || 'file').replace(/ies$/, 'y').replace(/s$/, ''), what = m[1].toLowerCase().replace(/^the /, '');
+  return folder === what ? `the ${what}` : `the ${what} ${folder}`;
+}
+// Lower-case the first letter, but not of an acronym ("PRD from the idea" stays).
+const lower = s => s.replace(/^(.)(?![A-Z])/, c => c.toLowerCase());
+
+// One step of a workflow in plain words, e.g. "Product Owner and Market Analyst work on it at the same time: … Needs
+// decisions.md. Produces prd.md and market.md." agents: agentsOf(org); steps: the workflow's steps; workflows: all.
+export function describeStep(s, agents = {}, steps = [], workflows = []) {
+  const names = (s.agents || []).map(a => agents[a]?.title || a);
+  const out = [];
+  const does = s.does ? `: ${lower(s.does.replace(/\.$/, ''))}.` : '.';
+  if (s.kind === 'agents') {
+    if (!names.length) out.push('No one is assigned yet: pick at least one team member.');
+    else if (names.length === 1) out.push(`${names[0]} does it${does}`);
+    else out.push(`${andList(names)} ${s.parallel ? 'work on it at the same time' : 'work on it one after another'}${does}`);
+  } else if (s.kind === 'chief') {
+    out.push(s.run?.length ? `Claude (Chief of Staff) runs ${s.run.length === 1 ? 'a check' : `${s.run.length} checks`}${does === '.' ? ' and acts on what fails.' : does}`
+      : `Claude (Chief of Staff) ${s.does ? lower(s.does.replace(/\.$/, '')) : 'takes care of it'}.`);
+  } else if (s.kind === 'ceo') {
+    out.push(`You: ${lower(s.name || 'decide')}${s.does ? ` (${lower(s.does.replace(/\.$/, ''))})` : ''}. The team waits for you.`);
+  } else if (s.kind === 'gate') {
+    out.push(`You approve ${s.gate ? `gate ${s.gate}` : 'this step'}: nothing goes further until you say yes.`);
+  } else if (s.kind === 'workflow') {
+    const w = workflows.find(x => x.id === s.workflow);
+    out.push(`The “${w?.name || s.workflow}” workflow runs here, then this one continues.`);
+  }
+  if (s.when) out.push(`Only if ${lower(s.when.replace(/\.$/, ''))}.`);
+  if (s.alongside_previous) out.push('Starts together with the step before, without waiting for it.');
+  if (s.reads?.length) out.push(`Needs ${andList(s.reads.map(fileName))}.`);
+  if (s.writes?.length) out.push(`Produces ${andList(s.writes.map(fileName))}.`);
+  if (s.loop) {
+    const to = s.loop.back_to === s.id ? 'this step' : `“${steps.find(x => x.id === s.loop.back_to)?.name || s.loop.back_to}”`;
+    out.push(`If ${lower(s.loop.when || 'it needs another try').replace(/\.$/, '')}, it goes back to ${to}${s.loop.max ? `, at most ${s.loop.max} time${s.loop.max === 1 ? '' : 's'}` : ''}.`);
+  }
+  return out.join(' ');
+}
 export const GROUP_LABELS = { product: 'Product', video: 'Video', advisory: 'Advisory', company: 'Company', custom: 'Custom' };
 
 export function agentsOf(org) {

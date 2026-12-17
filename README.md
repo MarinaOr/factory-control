@@ -9,8 +9,12 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
   - Every workflow as swimlanes: who does each step, when, and what it hands on.
   - A "who works with whom" view for each agent.
   - Editing: add, remove, reorder or reassign steps, set conditions and retry loops, or create a new workflow (blank or copied) and run it.
+  - Plain words: each step is described in a sentence (who does it, what it needs and produces, when it goes back), the editor asks simple questions and shows the sentence as you type, and “How to read and change a workflow” explains the terms.
   - Rules that protect the company (gates, tests before code, separation of duties, at most 3 rounds) come from Factory's
     `company/workflow-rules.json` and are checked before saving.
+- **Your software** (Overview): every product and video with its stage, what is happening now, which departments are on it and whether it needs you.
+- **Product cockpit** (open a product): what is happening now, each department's part (what it is doing, what it needs from the others and what it delivers, each document marked written or not yet), the current stage step by step, the requirements at a glance and every document, readable. Worked out from the workflows (who does each step, what it reads and writes) and the files the team has written.
+- **Board by department** (Projects → Board): every task in progress across all products and videos, one column per department and one for you, with a filter per product.
 - **Projects**: products grouped by type, read from every working branch so you also see products still in progress, plus videos. You can create a new product or video from the company templates.
 - **Ask Claude**: describe a change to teams, roles, interactions or workflows in plain words (Organisation, Workflows or Team). The Chief of Staff makes it with Factory's `/change-setup` skill, keeps the company rules, and opens a pull request for you to merge.
 - **Documents, readable**: open a product to see its requirements at a glance (the PRD's summary and every story with its acceptance criteria) and every document the team wrote, grouped as requirements, market, design and architecture, quality, and status and decisions, each rendered as a page rather than Markdown. Main documents that are still the template say "Not written yet". Videos show their brief, script and storyboard; Projects → Company documents shows proposals, growth and finance reports and the playbooks. Documents are read from the branch where the team is working.
