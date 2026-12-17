@@ -5,6 +5,7 @@ import {
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf
 } from './model.js';
+import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, resolvePath } from './markdown.js';
 
 // ---------- small helpers ----------
 const $ = id => document.getElementById(id);
@@ -74,6 +75,8 @@ function connect() { state.gh = state.cfg.token && state.cfg.owner && state.cfg.
 
 // ---------- loading the company from GitHub ----------
 const BRANCH_RE = /^(main|app\/|studio\/|claude\/|company\/)/;
+// Company documents shown in the reader: everything written under company/, the playbooks in docs/, and COMPANY.md.
+const COMPANY_DOC_RE = /^(company\/.+\.md|docs\/[^/]+\.md|COMPANY\.md)$/;
 
 async function load() {
   const gh = state.gh; if (!gh) return null;
@@ -92,17 +95,20 @@ async function load() {
   const scan = branches.filter(b => BRANCH_RE.test(b.name)).slice(0, 40);
   sync.textContent = `Scanning ${scan.length} branches…`;
   const products = new Map(), videos = new Map();
+  let companyDocs = [];
   await pool(scan, 4, async b => {
     const tree = await gh.tree(b.commit.sha);
     const paths = new Map(tree.tree.filter(t => t.type === 'blob').map(t => [t.path, t.sha]));
+    const mdUnder = base => [...paths].filter(([p]) => p.startsWith(base) && p.endsWith('.md'));
+    if (b.name === 'main') companyDocs = [...paths].filter(([p]) => COMPANY_DOC_RE.test(p));
     for (const [path, sha] of paths) {
       let m;
       if ((m = /^apps\/([^/]+)\/docs\/status\.md$/.exec(path))) {
         const stories = [...paths].filter(([p]) => p.startsWith(`apps/${m[1]}/docs/stories/STORY-`)).map(([, s]) => s);
-        const copies = products.get(m[1]) || []; copies.push({ slug: m[1], branch: b.name, sha, factory: paths.get(`apps/${m[1]}/factory.json`), stories });
+        const copies = products.get(m[1]) || []; copies.push({ slug: m[1], branch: b.name, sha, factory: paths.get(`apps/${m[1]}/factory.json`), stories, files: mdUnder(`apps/${m[1]}/`) });
         products.set(m[1], copies);
       } else if ((m = /^studio\/([^/]+)\/status\.md$/.exec(path))) {
-        const copies = videos.get(m[1]) || []; copies.push({ slug: m[1], branch: b.name, sha });
+        const copies = videos.get(m[1]) || []; copies.push({ slug: m[1], branch: b.name, sha, files: mdUnder(`studio/${m[1]}/`) });
         videos.set(m[1], copies);
       }
     }
@@ -129,7 +135,7 @@ async function load() {
   const data = {
     org: JSON.parse(orgFile.text), orgSha: orgFile.sha, proposalsText: proposalsFile.text, proposalsSha: proposalsFile.sha,
     proposals, products: productList.sort((a, b) => a.name.localeCompare(b.name)), videos: videoList,
-    pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date(),
+    pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date(), companyDocs,
     workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null
   };
   data.stage = companyStage(data.products);
@@ -479,13 +485,15 @@ function viewProjects() {
       el('div', { class: 'grid' }, list.map(productCard))))
       : [el('p', { class: 'muted' }, 'No products yet. Start one with "New product".')]),
     el('section', { class: 'section' }, el('h2', {}, `Videos (${d.videos.length})`),
-      d.videos.length ? el('div', { class: 'grid' }, d.videos.map(videoCard)) : el('p', { class: 'muted' }, 'No videos yet.')));
+      d.videos.length ? el('div', { class: 'grid' }, d.videos.map(videoCard)) : el('p', { class: 'muted' }, 'No videos yet.')),
+    el('section', { class: 'section' }, el('h2', {}, 'Company documents'),
+      el('p', {}, el('a', { href: '#company-docs' }, `Proposals, growth and finance reports, and the playbooks (${d.companyDocs.length})`))));
 }
 
 function productCard(p) {
   const d = state.data, gate = waitingGate(p.stage);
   return el('div', { class: 'card' },
-    el('div', { class: 'spread' }, el('h3', {}, p.name), el('span', { class: `pill${(RING_BY_STAGE[p.stage] || 0) > 1 ? ' acc' : ''}` }, ringName(d, RING_BY_STAGE[p.stage] || 0))),
+    el('div', { class: 'spread' }, el('h3', {}, el('a', { href: `#product-${encodeURIComponent(p.slug)}`, class: 'plainlink' }, p.name)), el('span', { class: `pill${(RING_BY_STAGE[p.stage] || 0) > 1 ? ' acc' : ''}` }, ringName(d, RING_BY_STAGE[p.stage] || 0))),
     p.idea ? el('p', { class: 'muted small' }, p.idea.length > 180 ? p.idea.slice(0, 177) + '…' : p.idea) : null,
     pipeline(PRODUCT_PHASES, phaseOf(p.stage)),
     el('p', { class: 'small' }, `Stage: ${p.stage}`, gate ? ` · waiting for you: ${gate}` : '',
@@ -495,14 +503,198 @@ function productCard(p) {
     el('div', { class: 'row' },
       gate ? el('button', { class: 'small', type: 'button', onclick: e => { if (window.confirm(`Approve ${gate} for ${p.name}?`)) sendCommand(`[factory] Approve ${gate} for ${p.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: p.slug, gate }), e.currentTarget); } }, `Approve ${gate}`) : null,
       el('button', { class: gate ? 'ghost small' : 'small', type: 'button', onclick: e => sendCommand(`[factory] Next step for ${p.slug}`, COMMANDS.find(c => c.id === 'next').text({ product: p.slug }), e.currentTarget) }, 'Next step'),
-      el('a', { href: `https://github.com/${state.cfg.owner}/${state.cfg.repo}/tree/${encodeURIComponent(p.branch)}/apps/${p.slug}`, target: '_blank', rel: 'noopener' }, 'Files')));
+      el('a', { href: `#product-${encodeURIComponent(p.slug)}` }, 'Requirements and documents')));
 }
 
 function videoCard(v) {
   return el('div', { class: 'card' },
-    el('h3', {}, v.title), el('p', { class: 'muted small' }, [v.platform, v.product].filter(Boolean).join(' · ') || ' '),
+    el('h3', {}, el('a', { href: `#video-${encodeURIComponent(v.slug)}`, class: 'plainlink' }, v.title)), el('p', { class: 'muted small' }, [v.platform, v.product].filter(Boolean).join(' · ') || ' '),
     pipeline(VIDEO_STAGES.map(([, l]) => l), videoPhase(v.stage)),
-    el('div', { class: 'row' }, el('button', { class: 'small', type: 'button', onclick: e => sendCommand(`[factory] Move video ${v.slug} forward`, COMMANDS.find(c => c.id === 'video').text({ video: v.slug }), e.currentTarget) }, 'Next step')));
+    el('div', { class: 'row' }, el('a', { href: `#video-${encodeURIComponent(v.slug)}` }, 'Brief, script and storyboard'), el('button', { class: 'small', type: 'button', onclick: e => sendCommand(`[factory] Move video ${v.slug} forward`, COMMANDS.find(c => c.id === 'video').text({ video: v.slug }), e.currentTarget) }, 'Next step')));
+}
+
+// ---------- Documents: what the team wrote, readable ----------
+const blobCache = new Map();
+function readBlob(sha) {
+  if (!blobCache.has(sha)) blobCache.set(sha, state.gh.blob(sha).catch(e => { blobCache.delete(sha); throw e; }));
+  return blobCache.get(sha);
+}
+const docHref = (branch, path, hash = '') => `#doc?${new URLSearchParams({ b: branch, p: path, ...(hash ? { h: hash } : {}) })}`;
+const plain = md => md.replace(/<!--[\s\S]*?-->/g, '').replace(/[*_`#>|]/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\s+/g, ' ').trim();
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+// Main documents start with a Summary (docs/process.md, "Lean documents"); one still showing the template's is not written yet.
+const MAIN_DOC_RE = /(^|\/)(prd|market|ux|architecture|compliance|pricing|marketing-plan|beta-plan)\.md$/;
+
+function backLink(href, label) { return el('p', { class: 'small back' }, el('a', { href }, `← ${label}`)); }
+function notFound(what) {
+  return el('div', { class: 'stack' }, backLink('#projects', 'Projects'), el('h1', {}, `${what} not found`),
+    el('p', { class: 'muted' }, 'It may have been renamed, or its branch deleted. Press Refresh to read the company again.'));
+}
+
+// A list of documents; titles and summaries fill in as they arrive.
+function docList(branch, docs) {
+  return el('div', { class: 'doclist' }, docs.map(doc => {
+    const title = el('b', {}, doc.rel.split('/').pop().replace(/\.md$/, '').replace(/[-_]/g, ' '));
+    const preview = el('span', { class: 'muted small' }, '');
+    readBlob(doc.sha).then(md => {
+      title.textContent = docTitle(md, doc.path);
+      const summary = summaryOf(md);
+      if (summary) preview.textContent = clip(plain(summary), 220);
+      else if (MAIN_DOC_RE.test(doc.path)) { preview.textContent = 'Not written yet'; preview.classList.add('pending'); }
+    }).catch(() => { preview.textContent = 'Could not be read. Press Refresh.'; });
+    return el('a', { class: 'docrow', href: docHref(branch, doc.path) }, title, preview, el('span', { class: 'muted small path' }, doc.rel));
+  }));
+}
+
+function viewProduct(slug) {
+  const d = state.data; if (!d) return needsSetup();
+  const p = d.products.find(x => x.slug === slug);
+  if (!p) return notFound('Product');
+  const gate = waitingGate(p.stage), base = `apps/${slug}/`;
+  const groups = groupDocs(p.files || [], base);
+  const glance = el('div', { class: 'stack' }, el('p', { class: 'muted' }, 'Reading the requirements…'));
+  fillRequirements(p, groups, glance);
+  return el('div', {},
+    backLink('#projects', 'Projects'),
+    el('div', { class: 'spread' }, el('h1', {}, p.name), el('span', { class: `pill${(RING_BY_STAGE[p.stage] || 0) > 1 ? ' acc' : ''}` }, ringName(d, RING_BY_STAGE[p.stage] || 0))),
+    p.idea ? el('p', { class: 'muted', style: 'margin-top:10px;max-width:70ch' }, p.idea) : null,
+    el('div', { style: 'margin-top:14px' }, pipeline(PRODUCT_PHASES, phaseOf(p.stage))),
+    el('p', { class: 'muted small', style: 'margin-top:8px' }, `Stage: ${p.stage}`, gate ? ` · waiting for you: ${gate}` : '',
+      p.storiesTotal ? ` · ${p.storiesDone}/${p.storiesTotal} stories done` : '', ` · from branch ${p.branch}`),
+    el('div', { class: 'row', style: 'margin-top:12px' },
+      gate ? el('button', { class: 'small', type: 'button', onclick: e => { if (window.confirm(`Approve ${gate} for ${p.name}?`)) sendCommand(`[factory] Approve ${gate} for ${p.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: p.slug, gate }), e.currentTarget); } }, `Approve ${gate}`) : null,
+      el('button', { class: gate ? 'ghost small' : 'small', type: 'button', onclick: e => sendCommand(`[factory] Next step for ${p.slug}`, COMMANDS.find(c => c.id === 'next').text({ product: p.slug }), e.currentTarget) }, 'Next step'),
+      el('a', { href: `https://github.com/${state.cfg.owner}/${state.cfg.repo}/tree/${encodeURIComponent(p.branch)}/apps/${p.slug}`, target: '_blank', rel: 'noopener' }, 'All files on GitHub')),
+    el('section', { class: 'section' }, el('h2', {}, 'Requirements at a glance'), glance),
+    el('section', { class: 'section' }, el('h2', {}, 'Documents'),
+      groups.length ? groups.map(g => el('div', { class: 'docgroup' }, el('h3', {}, g.name), docList(p.branch, g.docs)))
+        : el('p', { class: 'muted' }, 'No documents yet.')));
+}
+
+// The PRD's summary and every story with its acceptance criteria, on one screen.
+async function fillRequirements(p, groups, box) {
+  const docs = groups.flatMap(g => g.docs);
+  const prd = docs.find(x => x.rel === 'docs/prd.md');
+  const stories = docs.filter(x => /^docs\/stories\/STORY-/.test(x.rel));
+  try {
+    const parts = [];
+    const prdText = prd ? await readBlob(prd.sha) : '';
+    const summary = summaryOf(prdText);
+    parts.push(el('div', { class: 'card' },
+      el('div', { class: 'spread' }, el('h3', {}, 'Product requirements (PRD)'), prd ? el('a', { href: docHref(p.branch, prd.path) }, 'Read the full PRD') : null),
+      summary ? mdBlock(summary, p.branch, prd.path) : el('p', { class: 'muted' }, prd ? 'Not written yet: the product owner writes it in Discover, before gate G1.' : 'There is no PRD yet.')));
+    if (stories.length) {
+      const parsed = await pool(stories, 6, async s => ({ ...parseStory(await readBlob(s.sha), s.path), doc: s }));
+      parts.push(el('div', {},
+        el('h3', { style: 'margin:8px 0 10px' }, `Stories (${parsed.length})`),
+        el('div', { class: 'stories' }, parsed.map(s => el('details', { class: 'story' },
+          el('summary', {}, el('b', {}, s.id), ` ${s.title} `, el('span', { class: `pill status-${s.status.replace(/[^a-z-]/g, '')}` }, s.status),
+            el('span', { class: 'muted small' }, ` · ${s.acs.length} acceptance ${s.acs.length === 1 ? 'criterion' : 'criteria'}`)),
+          s.covers ? el('p', { class: 'muted small' }, `Covers: ${s.covers}`) : null,
+          s.acs.length ? el('ul', { class: 'acs' }, s.acs.map(a => el('li', {}, el('b', {}, `${a.id} `), inlineMd(a.text, p.branch, s.doc.path))))
+            : el('p', { class: 'muted small' }, 'No acceptance criteria yet.'),
+          el('a', { class: 'small', href: docHref(p.branch, s.doc.path) }, 'Open the story'))))));
+    } else {
+      parts.push(el('p', { class: 'muted' }, 'No stories yet: the project manager writes them in Plan, after gate G2.'));
+    }
+    box.replaceChildren(...parts);
+  } catch (e) {
+    box.replaceChildren(el('p', { class: 'bad' }, `Could not read the requirements: ${errText(e)}`));
+  }
+}
+
+// Links inside a document: other documents open here; anything else on GitHub (or the web).
+function linkFor(branch, docPath) {
+  return href => {
+    if (/^(https?:|mailto:)/i.test(href)) return { href, external: true };
+    if (href.startsWith('#')) return { anchor: href.slice(1) };
+    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return null; // javascript:, data: and other schemes are not links
+    const { path, hash } = resolvePath(docPath, href);
+    if (path.endsWith('.md')) return { href: docHref(branch, path, hash) };
+    return { href: `https://github.com/${state.cfg.owner}/${state.cfg.repo}/blob/${encodeURIComponent(branch)}/${path}`, external: true };
+  };
+}
+function mdBlock(md, branch, docPath) {
+  const box = el('div', { class: 'md' });
+  box.innerHTML = renderMarkdown(md, { link: linkFor(branch, docPath) }); // renderMarkdown escapes all text
+  box.addEventListener('click', e => {
+    const a = e.target.closest('a[data-anchor]'); if (!a) return;
+    e.preventDefault();
+    box.querySelector(`#${CSS.escape(`md-${a.dataset.anchor.toLowerCase()}`)}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  return box;
+}
+function inlineMd(text, branch, docPath) {
+  const span = el('span', {});
+  span.innerHTML = renderMarkdown(text, { link: linkFor(branch, docPath) }).replace(/^<p>|<\/p>$/g, '');
+  return span;
+}
+
+// Where a document comes from, for the way back.
+function docOwner(path) {
+  const d = state.data;
+  let m;
+  if ((m = /^apps\/([^/]+)\//.exec(path)) && d.products.some(p => p.slug === m[1])) return { href: `#product-${encodeURIComponent(m[1])}`, label: d.products.find(p => p.slug === m[1]).name };
+  if ((m = /^studio\/([^/]+)\//.exec(path)) && d.videos.some(v => v.slug === m[1])) return { href: `#video-${encodeURIComponent(m[1])}`, label: d.videos.find(v => v.slug === m[1]).title };
+  return { href: '#company-docs', label: 'Company documents' };
+}
+
+function viewDoc(q) {
+  const d = state.data; if (!d) return needsSetup();
+  const branch = q.get('b') || 'main', path = q.get('p') || '', hash = q.get('h') || '';
+  const known = [...d.products.filter(p => p.branch === branch).flatMap(p => p.files || []), ...d.videos.filter(v => v.branch === branch).flatMap(v => v.files || []),
+    ...(branch === 'main' ? d.companyDocs : [])].find(([p]) => p === path);
+  const owner = docOwner(path);
+  const title = el('h1', {}, path.split('/').pop().replace(/\.md$/, ''));
+  const body = el('div', {}, el('p', { class: 'muted' }, 'Reading…'));
+  (known ? readBlob(known[1]) : state.gh.file(path, branch).then(f => f.text)).then(md => {
+    title.textContent = docTitle(md, path);
+    const box = mdBlock(md, branch, path);
+    const h1 = box.querySelector('h1'); if (h1 && h1.textContent.trim() === title.textContent.trim()) h1.remove();
+    body.replaceChildren(box);
+    if (hash) box.querySelector(`#${CSS.escape(`md-${hash.toLowerCase()}`)}`)?.scrollIntoView({ block: 'start' });
+  }).catch(e => body.replaceChildren(el('p', { class: 'bad' }, e.status === 404 ? 'This document does not exist on that branch.' : `Could not read it: ${errText(e)}`)));
+  return el('div', { class: 'docview' },
+    backLink(owner.href, owner.label), title,
+    el('p', { class: 'muted small', style: 'margin:8px 0 20px' }, `${path} · branch ${branch} · `,
+      el('a', { href: `https://github.com/${state.cfg.owner}/${state.cfg.repo}/blob/${encodeURIComponent(branch)}/${path}`, target: '_blank', rel: 'noopener' }, 'Open on GitHub')),
+    body);
+}
+
+const VIDEO_ORDER = ['brief.md', 'script.md', 'storyboard.md', 'review.md', 'status.md'];
+function viewVideo(slug) {
+  const d = state.data; if (!d) return needsSetup();
+  const v = d.videos.find(x => x.slug === slug);
+  if (!v) return notFound('Video');
+  const base = `studio/${slug}/`;
+  const rank = rel => { const k = VIDEO_ORDER.indexOf(rel); return k < 0 ? VIDEO_ORDER.length : k; };
+  const docs = (v.files || []).map(([path, sha]) => ({ path, sha, rel: path.slice(base.length) }))
+    .sort((a, b) => rank(a.rel) - rank(b.rel) || a.rel.localeCompare(b.rel));
+  return el('div', {},
+    backLink('#projects', 'Projects'),
+    el('h1', {}, v.title),
+    el('p', { class: 'muted', style: 'margin-top:10px' }, [v.platform, v.product, `branch ${v.branch}`].filter(Boolean).join(' · ')),
+    el('div', { style: 'margin-top:14px' }, pipeline(VIDEO_STAGES.map(([, l]) => l), videoPhase(v.stage))),
+    el('section', { class: 'section' }, el('h2', {}, 'Documents'), docs.length ? docList(v.branch, docs) : el('p', { class: 'muted' }, 'No documents yet.')));
+}
+
+const COMPANY_GROUPS = [
+  ['Decisions for you', /^company\/proposals\.md$/],
+  ['Business growth', /^company\/growth\//],
+  ['Finance', /^company\/finance\//],
+  ['How the company works', /^(COMPANY\.md|docs\/)/],
+  ['Other', /./]
+];
+function viewCompanyDocs() {
+  const d = state.data; if (!d) return needsSetup();
+  const docs = d.companyDocs.map(([path, sha]) => ({ path, sha, rel: path }));
+  const groups = COMPANY_GROUPS.map(([name, re]) => ({ name, re, docs: [] }));
+  for (const doc of docs) groups.find(g => g.re.test(doc.path)).docs.push(doc);
+  return el('div', {},
+    backLink('#projects', 'Projects'),
+    el('h1', {}, 'Company documents'),
+    el('p', { class: 'muted', style: 'margin:8px 0 0;max-width:70ch' }, 'What the advisory departments and the Chief of Staff have written, from main.'),
+    ...groups.filter(g => g.docs.length).map(g => el('section', { class: 'section' }, el('h2', {}, g.name), docList('main', g.docs.sort((a, b) => a.path.localeCompare(b.path))))));
 }
 
 async function renderFromTemplate(templateDir, destDir, values) {
@@ -1082,7 +1274,7 @@ async function saveWorkflows(button) {
 // ---------- routing ----------
 async function route() {
   const hash = location.hash.slice(1) || 'overview';
-  const tab = hash.startsWith('thread-') ? 'team' : hash;
+  const tab = hash.startsWith('thread-') ? 'team' : /^(product-|video-|doc\?|company-docs$)/.test(hash) ? 'projects' : hash;
   for (const a of document.querySelectorAll('#tabs a')) {
     if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
@@ -1090,7 +1282,12 @@ async function route() {
   if (!state.gh && tab !== 'settings') { view.replaceChildren(needsSetup()); return; }
   if (state.loading && tab !== 'settings') view.replaceChildren(el('p', { class: 'muted pad' }, 'Loading the company…'));
   const views = { overview: viewOverview, organisation: viewOrganisation, workflows: viewWorkflows, projects: viewProjects, team: viewTeam, settings: viewSettings };
-  const node = hash.startsWith('thread-') ? await viewThread(Number(hash.slice(7))) : (views[tab] || viewOverview)();
+  const node = hash.startsWith('thread-') ? await viewThread(Number(hash.slice(7)))
+    : hash.startsWith('product-') ? viewProduct(decodeURIComponent(hash.slice(8)))
+    : hash.startsWith('video-') ? viewVideo(decodeURIComponent(hash.slice(6)))
+    : hash.startsWith('doc?') ? viewDoc(new URLSearchParams(hash.slice(4)))
+    : hash === 'company-docs' ? viewCompanyDocs()
+    : (views[tab] || viewOverview)();
   view.replaceChildren(node);
 }
 

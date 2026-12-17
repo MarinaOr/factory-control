@@ -137,3 +137,35 @@ button.linkish{background:none;border:0;padding:0;min-height:0;color:var(--acc);
 .unsaved .errs{max-height:30vh;overflow:auto}
 @media(max-width:760px){.srow{grid-template-columns:minmax(0,1fr);min-width:0}.srow .cell,.srow.shead{display:none}.who-inline{display:flex}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+/* documents */
+.back{margin-bottom:10px}.back a{text-decoration:none}
+a.plainlink{color:inherit;text-decoration:none}a.plainlink:hover{text-decoration:underline}
+.docgroup{margin-top:18px}.docgroup h3{margin-bottom:8px}
+.doclist{display:grid;gap:8px}
+a.docrow{display:grid;gap:2px;padding:12px 14px;border:1px solid var(--line);color:inherit;text-decoration:none;background:var(--bg)}
+a.docrow:hover{border-color:var(--acc)}
+a.docrow .path{font-size:12px}
+.pending{font-style:italic}
+.stories{display:grid;gap:8px}
+details.story{border:1px solid var(--line);padding:10px 14px}
+details.story summary{cursor:pointer;line-height:1.6}
+details.story[open] summary{margin-bottom:8px}
+ul.acs{margin:8px 0;padding-left:20px;display:grid;gap:6px}
+.pill.status-done{background:var(--acc);color:var(--on);border-color:var(--acc)}
+.bad{color:var(--bad)}
+.md{line-height:1.6;max-width:80ch;overflow-wrap:anywhere}
+.md>*+*{margin-top:12px}
+.md h1,.md h2,.md h3,.md h4{margin-top:26px}
+.md h1{font-size:30px}.md h2{font-size:24px}.md h3{font-size:19px}.md h4,.md h5,.md h6{font-size:16px;font-family:inherit;font-weight:700}
+.md ul,.md ol{padding-left:22px;margin-bottom:0}.md li+li{margin-top:4px}
+.md li.tasklist{list-style:none;margin-left:-20px}
+.md .task.done{color:var(--acc)}
+.md code{font:14px ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--soft);padding:1px 4px}
+.md pre{background:var(--soft);padding:12px 14px;overflow-x:auto}.md pre code{background:none;padding:0}
+.md blockquote{margin:12px 0;padding:2px 14px;border-left:4px solid var(--line);color:var(--mute)}
+.md hr{border:0;border-top:1px solid var(--line);margin:22px 0}
+.md .tablewrap{overflow-x:auto}
+.md table{border-collapse:collapse;font-size:15px;min-width:60%}
+.md th,.md td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}
+.md th{background:var(--soft)}
+.card .md{margin-top:10px}

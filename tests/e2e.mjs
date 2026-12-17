@@ -52,6 +52,13 @@ branchFrom('main', 'main', { ...product('pureskin', 'Skin care tracker', 'discov
   'company/proposals.md': textAt('main', 'company/proposals.md').trimEnd() + '\n\n## P-001 · finance · Keep CI on the free tier\n- Status: pending\n- Proposed by: finance-controller · 2026-12-12\n- Proposal: stay within 2,000 free minutes\n- Decision: _CEO, YYYY-MM-DD, and any conditions_\n' }, 'seed products');
 { const s = textAt('main', 'studio/launch-teaser/status.md').replace('- **Stage:** brief', '- **Stage:** awaiting-approval'); branchFrom('main', 'main', { 'studio/launch-teaser/status.md': s }, 'video'); }
 branchFrom('main', 'claude/kind-ritchie', product('pureskin', 'Skin care tracker', 'plan', 'mobile app', ['done', 'ready', 'draft']), 'pureskin plan');
+// The live PureSkin copy has a written PRD and stories, as the product owner and project manager would leave them.
+branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', {
+  'apps/pureskin/docs/prd.md': textAt('claude/kind-ritchie', 'apps/pureskin/docs/prd.md')
+    .replace(/## Summary\n[^\n]*\n/, '## Summary\nPureSkin helps people with **sensitive skin** track products and reactions. Must scope: a product diary and a reaction log. See [the market](market.md) and [requirements](#5-functional-requirements).\n')
+    .replace('| FR-1 | The system shall … | E1 | Must |', '| FR-1 | The user can log a product with its ingredients | E1 | Must |\n| FR-2 | The user can record a skin reaction <script>window.__pwned = 1</script> | E1 | Must |'),
+  'apps/pureskin/docs/stories/STORY-001.md': '# STORY-001: Log a product\n\n- **Status:** done\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty diary, when I add "Calm Cream", then it is listed with today\'s date.\n- **AC-001-2:** Given a product, when I add ingredients, then they are saved.\n'
+}, 'pureskin prd');
 branchFrom('main', 'app/recipe-planner', product('recipe-planner', 'Plan weekly meals from what is in the fridge', 'awaiting-G1', 'web app'), 'recipe');
 branchFrom('main', 'feature/ignored', { 'apps/ghost/docs/status.md': '- **Stage:** build\n' }, 'not scanned');
 
@@ -190,6 +197,39 @@ await step('projects grouped by type, newest copy of each product', async () => 
   assert.equal(await page.getByRole('heading', { name: 'PureSkin' }).count(), 0);
   await page.getByRole('button', { name: /^All/ }).click();
   await page.screenshot({ path: join(SHOTS, 'projects.png'), fullPage: true });
+});
+
+await step('read the requirements and the documents', async () => {
+  const card = page.locator('.card', { has: page.getByRole('heading', { name: 'PureSkin' }) });
+  await card.getByRole('link', { name: 'Requirements and documents' }).click();
+  await page.getByRole('heading', { name: 'PureSkin', level: 1 }).waitFor();
+  await page.locator('.card .md').getByText('helps people with sensitive skin', { exact: false }).waitFor();
+  await page.getByText('Stories (3)').waitFor();
+  await page.getByText('AC-001-1', { exact: true }).waitFor({ state: 'attached' });
+  await page.locator('details.story', { hasText: 'Log a product' }).locator('summary').click();
+  await page.getByText('then it is listed with today\'s date.', { exact: false }).waitFor();
+  const market = page.locator('a.docrow', { hasText: 'docs/market.md' });
+  await market.getByText('Not written yet').waitFor();
+  await page.screenshot({ path: join(SHOTS, 'product.png'), fullPage: true });
+  await page.getByRole('link', { name: 'Read the full PRD' }).click();
+  await page.getByRole('cell', { name: 'The user can log a product with its ingredients' }).waitFor();
+  await page.getByText('<script>window.__pwned = 1</script>', { exact: false }).waitFor();
+  assert.equal(await page.evaluate(() => window.__pwned), undefined);
+  assert.match(page.url(), /#doc\?b=claude%2Fkind-ritchie&p=apps%2Fpureskin%2Fdocs%2Fprd\.md$/);
+  await page.screenshot({ path: join(SHOTS, 'doc.png'), fullPage: true });
+  await page.locator('.md').getByRole('link', { name: 'the market' }).click();
+  await page.waitForURL(/p=apps%2Fpureskin%2Fdocs%2Fmarket\.md/);
+  await page.getByText('apps/pureskin/docs/market.md · branch claude/kind-ritchie', { exact: false }).waitFor();
+  await page.getByRole('link', { name: '← PureSkin' }).click();
+  await page.getByText('Requirements at a glance').waitFor();
+  await page.getByRole('link', { name: '← Projects' }).click();
+  await page.getByRole('link', { name: 'Brief, script and storyboard' }).click();
+  await page.locator('a.docrow', { hasText: 'brief.md' }).waitFor();
+  await page.getByRole('link', { name: '← Projects' }).click();
+  await page.getByRole('link', { name: /Proposals, growth and finance reports/ }).click();
+  await page.getByRole('heading', { name: 'Decisions for you' }).waitFor();
+  await page.locator('a.docrow', { hasText: 'company/proposals.md' }).click();
+  await page.getByText('Keep CI on the free tier', { exact: false }).first().waitFor();
 });
 
 await step('silence a department and an agent, add an agent, save as one commit', async () => {
