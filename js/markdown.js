@@ -149,8 +149,19 @@ export function parseStory(md, path = '') {
   const acs = [...(md || '').matchAll(/^\s*-\s+\*\*(AC-[\w-]+):\*\*\s*(.+)$/gm)].map(([, id, text]) => ({ id, text: text.trim() }));
   const fileId = (/(STORY-\d+)/.exec(path) || [])[1] || '';
   const id = head ? head[1] : fileId, fallback = docTitle(md, path);
+  // The KPI fields (Factory's docs/process.md, "KPIs"). Read outside comments, where the template shows examples; a
+  // placeholder ("feature | bug", "_set by the Chief of Staff…_", "STORY-NNN") or "none" counts as not set.
+  const visible = (md || '').replace(/<!--[\s\S]*?(-->|$)/g, '');
+  const kpiField = name => {
+    const value = (new RegExp(`^-\\s+\\*\\*${name}:\\*\\*[ \\t]*(.*)$`, 'mi').exec(visible) || [])[1]?.trim() || '';
+    return value.includes('|') || /^_/.test(value) || /^none\b/i.test(value) ? '' : value;
+  };
+  const type = (/^(feature|bug)\b/.exec(kpiField('Type').toLowerCase()) || [''])[0];
+  const foundAfter = ((/^STORY-\d+\b/i.exec(kpiField('Found after')) || [''])[0]).toUpperCase();
+  const foundIn = (/^[a-z][a-z-]*/.exec(kpiField('Found in').toLowerCase()) || [''])[0];
+  const rounds = /^(\d+)\b/.exec(kpiField('Build rounds'));
   return { id, title: head ? head[2].trim() : fallback === id ? '' : fallback, status: (/^[a-z-]+/.exec(field('Status').toLowerCase()) || ['draft'])[0],
-    size: field('Size'), covers: field('Covers'), acs };
+    size: field('Size'), covers: field('Covers'), acs, type, foundAfter, foundIn, buildRounds: rounds ? Number(rounds[1]) : null };
 }
 
 // Where each of a product's documents belongs, for a reader rather than a file browser.

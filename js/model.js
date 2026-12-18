@@ -416,6 +416,27 @@ export function validateWorkflows(data, rules, org) {
     const pos = o.steps.filter(x => ids.includes(x)).map(x => ids.indexOf(x));
     if (pos.some((p, i) => i && p < pos[i - 1])) errors.push(`${o.workflow}: keep ${o.steps.join(' → ')} in this order. ${o.why}`);
   }
+  errors.push(...skipRuleErrors(workflows, rules.skip_rules, known));
+  return errors;
+}
+
+// Whether the project manager may skip this step (Factory's workflow-rules.json "skip_rules"): never for the kinds and
+// agents listed there, unless the step is a listed fact condition the Chief of Staff checks. Without skip_rules: null.
+export function neverSkipped(step, workflowId, skip) {
+  if (!skip) return null;
+  if ((skip.fact_conditions || []).some(f => f.workflow === workflowId && f.step === step.id)) return false;
+  return (skip.never_kinds || []).includes(step.kind) || (step.agents || []).some(a => (skip.never_agents || []).includes(a));
+}
+
+// Mirrors Factory's scripts/workflows.py _skip_rule_errors: a step that is never skipped keeps no `when` condition.
+function skipRuleErrors(workflows, skip, known) {
+  if (!skip) return [];
+  const errors = [];
+  if (skip.steward && !(skip.steward in known)) errors.push(`skip_rules: the resource steward '${skip.steward}' is not an agent in company/org.json.`);
+  for (const w of workflows) for (const s of w.steps || []) {
+    if (!String(s.when ?? '').trim() || !neverSkipped(s, w.id, skip)) continue;
+    errors.push(`${w.id} › ${s.id}: this step is never skipped, so it can't have a 'when' condition (the project-manager may skip steps that have one). ${skip.why || ''}`.trimEnd());
+  }
   return errors;
 }
 

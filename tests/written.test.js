@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as progress from '../js/progress.js';
-import { needsFactory, factoryJson, newProductFiles, WRITTEN } from './factory-files.mjs';
+import { needsFactory, factoryJson, newProductFiles, withResourcePlan, WRITTEN } from './factory-files.mjs';
 
 const { productTasks, departmentParts, outputState } = progress;
 const isWritten = (rel, text) => progress.isWritten(rel, text); // namespace call: fails with "not a function" until it exists
@@ -25,6 +25,8 @@ const run = (stage, files) => {
 const task = (r, what) => r.tasks.filter(t => t.what === what);
 const part = (r, name) => r.parts.find(p => p.deptName === name);
 const out = (p, path) => p.outputs.find(o => o.path === path);
+// Plan's first step, by id (its name changed on Factory's KPI branch, where it also writes the resource plan).
+const STORIES = () => factoryJson('company/workflows.json').workflows.find(w => w.id === 'plan').steps.find(s => s.id === 'stories').name;
 
 test('MF-2-1: template files never count as written', () => {
   assert.equal(isWritten('docs/stories/_template.md', '# STORY-NNN: _title_\n\n- **Status:** draft\n'), false);
@@ -108,7 +110,7 @@ test('MF-2-2: every Factory template document reads as not written', NEEDS, () =
 
 test('MF-2-3: a fresh product in Plan is still writing its stories and backlog', NEEDS, () => {
   const r = run('plan', newProductFiles());
-  const stories = task(r, 'Write stories and backlog');
+  const stories = task(r, STORIES());
   assert.ok(stories.length, 'the plan has the step');
   assert.deepEqual(stories.map(t => t.state), stories.map(() => 'doing'));
   const product = part(r, 'Product'), engineering = part(r, 'Engineering');
@@ -122,8 +124,8 @@ test('MF-2-3: once the backlog and a story are written, the step is done', NEEDS
   const files = newProductFiles();
   files.set('docs/backlog.md', WRITTEN.backlog(files.get('docs/backlog.md')));
   files.set('docs/stories/STORY-001.md', WRITTEN.story);
-  const r = run('plan', files);
-  assert.deepEqual([...new Set(task(r, 'Write stories and backlog').map(t => t.state))], ['done']);
+  const r = run('plan', withResourcePlan(files));
+  assert.deepEqual([...new Set(task(r, STORIES()).map(t => t.state))], ['done']);
   assert.equal(out(part(r, 'Product'), 'docs/stories/').written, true);
   assert.equal(out(part(r, 'Product'), 'docs/backlog.md').written, true);
 });

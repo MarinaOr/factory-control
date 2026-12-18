@@ -123,7 +123,7 @@ test('MF-5-1: the old three-argument call still works', () => {
 
 test('MF-5-2: every product with a task waiting for the CEO is in the list', needsFactory('company/workflows.json', 'company/org.json'), () => {
   const workflows = factoryJson('company/workflows.json'), org = factoryJson('company/org.json');
-  const docs = new Map([['docs/backlog.md', { written: true }], ['docs/stories/STORY-001.md', { written: true }]]);
+  const docs = new Map([['docs/backlog.md', { written: true }], ['docs/stories/STORY-001.md', { written: true }], ['docs/resources.md', { written: true }]]);
   const products = [
     tidy({ stage: 'plan', backlogWritten: true }),
     { slug: 'recipe-planner', name: 'Recipe Planner', stage: 'awaiting-G2', questions: [], backlogWritten: false },

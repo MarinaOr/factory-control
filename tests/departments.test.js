@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as progress from '../js/progress.js';
-import { needsFactory, factoryJson, newProductFiles, WRITTEN } from './factory-files.mjs';
+import { needsFactory, factoryJson, newProductFiles, withResourcePlan, WRITTEN } from './factory-files.mjs';
 
 const { productTasks, departmentParts, nowLine } = progress;
 const NEEDS = needsFactory('templates/app', 'company/workflows.json', 'company/org.json');
@@ -17,7 +17,7 @@ function files(written, extra = {}) {
   const f = newProductFiles();
   for (const rel of written) f.set(rel, WRITTEN.summary(f.get(rel), SUMMARY[rel]));
   for (const [rel, text] of Object.entries(extra)) f.set(rel, typeof text === 'function' ? text(f.get(rel)) : text);
-  return f;
+  return withResourcePlan(f);
 }
 // silence: { departments: ['marketing'], agents: ['market-analyst'] }
 function orgWith({ departments = [], agents = [] } = {}) {

@@ -56,7 +56,8 @@ test('the Factory PRD template reads as not written yet', needsFactory('template
 
 test('stories: id, title, status and acceptance criteria', () => {
   const s = parseStory('# STORY-001: Log a product\n\n- **Status:** Done\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given x, when y, then z.\n- **AC-001-2:** Given a, then b.\n', 'apps/p/docs/stories/STORY-001-log.md');
-  assert.deepEqual(s, { id: 'STORY-001', title: 'Log a product', status: 'done', size: 'S', covers: 'FR-1',
+  const { id, title, status, size, covers, acs } = s; // KPI-1-3 adds the KPI fields (tests/kpi.test.js)
+  assert.deepEqual({ id, title, status, size, covers, acs }, { id: 'STORY-001', title: 'Log a product', status: 'done', size: 'S', covers: 'FR-1',
     acs: [{ id: 'AC-001-1', text: 'Given x, when y, then z.' }, { id: 'AC-001-2', text: 'Given a, then b.' }] });
   assert.deepEqual(parseStory('# STORY-002\n', 'docs/stories/STORY-002.md').title, '');
 });
