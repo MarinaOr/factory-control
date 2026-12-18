@@ -2,7 +2,8 @@
 // which tasks, and what each department needs (inputs) and delivers (outputs). Worked out from company/workflows.json
 // (who does each step and what it reads and writes) and from the files the team has written. No network, no DOM.
 
-import { agentsOf } from './model.js';
+import { agentsOf, pendingApproval } from './model.js';
+import { summaryOf } from './markdown.js';
 
 export const STAGE_WORKFLOW = {
   discover: 'discover', 'awaiting-G1': 'discover', design: 'design', 'awaiting-G2': 'design', plan: 'plan', build: 'build',
@@ -15,27 +16,68 @@ export const PRODUCT_WORKFLOWS = ['discover', 'design', 'plan', 'build-story', '
 export const CEO = { id: 'ceo', name: 'You (CEO)' };
 export const CHIEF = { id: 'chief', name: 'Chief of Staff' };
 
+// Everyone may add questions; they aren't anyone's deliverable, and adding one writes nothing.
+const SHARED = new Set(['docs/open-questions.md']);
+// Files the templates copy so the team has a pattern to follow: they never count as work done.
+const TEMPLATE_FILE = /(^|\/)(_template\.md|0000-template\.md|\.gitkeep)$/;
+// Documents that start as an empty frame: written once they hold what the team adds to them.
+const WRITTEN_WHEN = {
+  'docs/backlog.md': t => /STORY-\d+/.test(t), // it lists a story
+  'docs/alpha-log.md': t => /^\|\s*20\d\d-\d\d-\d\d/m.test(t), // a session row starts with a date
+  'CHANGELOG.md': t => /^##\s*\[\d/m.test(t), // a released version, not just [Unreleased]
+  'docs/decisions.md': t => /^-\s*Q-\d+/m.test(t), // a decision line
+  'docs/traceability.md': t => t.includes('AC-'), // it names an acceptance criterion
+  // A video's brief and script (paths relative to studio/<slug>/): the template leaves every field and hook empty,
+  // or shows an italic example ("_e.g. Instagram Reels_").
+  'brief.md': t => /^\s*-\s*\*\*[^*\n]+:\*\*[ \t]*(?!_)\S/m.test(t),
+  'script.md': t => /^\s*\d+\.[ \t]*\S/m.test(t)
+};
+
+// Has the team written this file, rather than the template copied it? rel: the path relative to the product folder
+// (e.g. 'docs/backlog.md'); text: its content. A main document (one with a "## Summary") is written once its Summary is.
+export function isWritten(rel, text = '') {
+  if (TEMPLATE_FILE.test(rel) || SHARED.has(rel)) return false;
+  if (/^##\s+Summary\s*$/m.test(text)) return Boolean(summaryOf(text));
+  const rule = WRITTEN_WHEN[rel];
+  return rule ? rule(text) : true;
+}
+
 // Is a step's output written? true / false, or null when the app can't tell (code folders, files named by pattern).
-// docs: Map of path (relative to the product folder) → { written }.
+// docs: Map of path (relative to the product folder) → { written }. A folder is written once it holds a written file
+// other than the template's.
 export function outputState(path, docs) {
   if (path.includes('<')) return null;
   if (path.endsWith('/')) {
     if (!path.startsWith('docs/')) return null;
-    return [...docs].some(([rel, d]) => rel.startsWith(path) && d.written);
+    return [...docs].some(([rel, d]) => rel.startsWith(path) && d.written && !TEMPLATE_FILE.test(rel));
   }
   if (!path.endsWith('.md')) return null;
   const d = docs.get(path);
   return d ? d.written : false;
 }
 
+// Evidence that a step wrote a file. Like outputState, except that open questions are no one's output, and a document
+// named by a pattern (docs/audits/release-<version>.md) counts once a written document matches it.
+function wrote(path, docs) {
+  if (SHARED.has(path)) return null;
+  if (!path.includes('<') || !path.startsWith('docs/')) return outputState(path, docs);
+  const re = new RegExp(`^${path.split(/<[^>]*>/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^/]+')}$`);
+  return [...docs].some(([rel, d]) => re.test(rel) && d.written);
+}
+
 // Where each step of the stage's workflow stands: done, active, upcoming, or optional (a step with a condition that
 // hasn't started). The active step is the first whose outputs aren't written yet; at an awaiting-G stage it is the gate.
-export function stepStates(workflow, docs, stage) {
+// The CEO's steps are never guessed done: a step that reads the open questions is done when none are left, any other
+// when the file it writes is written. Until then it is the active step (once the steps before it are done) and the
+// steps after it wait. A Chief of Staff step has no evidence of its own: it is done once a later step is reached.
+export function stepStates(workflow, docs, stage, { questions = [] } = {}) {
   const steps = workflow?.steps || [];
   const complete = steps.map(s => {
-    if (s.kind !== 'agents') return null;
-    const outs = (s.writes || []).map(p => outputState(p, docs)).filter(x => x !== null);
-    return outs.length ? outs.every(Boolean) : null;
+    const outs = (s.writes || []).map(p => wrote(p, docs)).filter(x => x !== null);
+    if (s.kind === 'agents') return outs.length ? outs.every(Boolean) : null;
+    if (s.kind !== 'ceo') return null;
+    if ((s.reads || []).includes('docs/open-questions.md')) return !questions.length;
+    return outs.length > 0 && outs.every(Boolean);
   });
   let active = -1;
   if (String(stage).startsWith('awaiting-')) active = steps.findIndex(s => s.kind === 'gate');
@@ -61,8 +103,6 @@ export const OWNERS = {
   'docs/backlog.md': 'project-manager', 'docs/stories/': 'project-manager', 'docs/audits/': 'test-auditor',
   'docs/reviews/': 'code-reviewer', 'CHANGELOG.md': 'release-engineer', 'docs/release-notes.md': 'release-engineer'
 };
-// Everyone may add questions; they aren't anyone's deliverable.
-const SHARED = new Set(['docs/open-questions.md']);
 const folderOf = p => (p.includes('<') ? p.replace(/[^/]*<[^>]*>[^/]*$/, '') : p);
 export function outputsOf(step, agentIds) {
   return (step.writes || []).filter(w => {
@@ -73,6 +113,8 @@ export function outputsOf(step, agentIds) {
 }
 
 const TASK_STATE = { done: 'done', active: 'doing', upcoming: 'next', optional: 'if needed', skipped: 'skipped' };
+// Work that should be under way but whose people are all silenced (themselves or their department) is blocked.
+const unlessSilenced = (who, state) => (state === 'doing' && who.length && who.every(w => w.active === false) ? 'blocked' : state);
 
 // People in a step, grouped by department: [{ dept, deptName, who: [{ id, title, active }] }].
 function byDepartment(ids, agents) {
@@ -94,7 +136,7 @@ function byDepartment(ids, agents) {
  *   workflows: company/workflows.json, org: company/org.json
  * Returns { workflow, steps, tasks, now } where each task is
  *   { key, product, productName, dept, deptName, who: [{ id, title, active }], what, state, outputs, inputs, story? }
- * and state is one of doing, waiting (for the CEO), next, if needed, done, skipped.
+ * and state is one of doing, waiting (for the CEO), blocked (everyone on it is silenced), next, if needed, done, skipped.
  */
 export function productTasks({ product, docs, stories = [], questions = [], workflows, org }) {
   const agents = agentsOf(org);
@@ -119,7 +161,7 @@ export function productTasks({ product, docs, stories = [], questions = [], work
         const round = s.id === product.currentStory && product.round ? ` · round ${product.round.n} of ${product.round.max}` : '';
         for (const d of depts) {
           const roles = agentSteps.filter(st => (st.agents || []).some(a => d.who.some(w => w.id === a))).map(st => st.name.toLowerCase());
-          add({ dept: d.dept, deptName: d.deptName, who: d.who, what: `${s.id} ${s.title}: ${roles.join(', ')}${round}`, state: 'doing',
+          add({ dept: d.dept, deptName: d.deptName, who: d.who, what: `${s.id} ${s.title}: ${roles.join(', ')}${round}`, state: unlessSilenced(d.who, 'doing'),
             story: s.id, outputs: agentSteps.flatMap(st => outputsOf(st, d.who.map(w => w.id))) });
         }
       } else if (s.status === 'ready' && first) {
@@ -132,12 +174,12 @@ export function productTasks({ product, docs, stories = [], questions = [], work
     if (!stories.length) add({ dept: CHIEF.id, deptName: CHIEF.name, what: 'No stories yet: the plan has to come first', state: 'next' });
     steps = (bs?.steps || []).map(step => ({ step, state: 'upcoming', complete: null }));
   } else if (workflow) {
-    steps = stepStates(workflow, docs, product.stage);
+    steps = stepStates(workflow, docs, product.stage, { questions });
     for (const { step, state } of steps) {
       const st = TASK_STATE[state];
       if (step.kind === 'agents') {
         for (const d of byDepartment(step.agents, agents)) {
-          add({ dept: d.dept, deptName: d.deptName, who: d.who, what: step.name, does: step.does || '', state: st,
+          add({ dept: d.dept, deptName: d.deptName, who: d.who, what: step.name, does: step.does || '', state: unlessSilenced(d.who, st),
             outputs: outputsOf(step, d.who.map(w => w.id)), inputs: step.reads || [] });
         }
       } else if (step.kind === 'gate' || step.kind === 'ceo') {
@@ -150,8 +192,10 @@ export function productTasks({ product, docs, stories = [], questions = [], work
       }
     }
   }
+  // Open questions wait for the CEO at any step; when the step for answering them is the one waiting, it says so already.
   const blocking = questions.filter(q => q.blocking).length;
-  if (questions.length) {
+  const answering = tasks.some(t => t.state === 'waiting' && t.inputs.includes('docs/open-questions.md'));
+  if (questions.length && !answering) {
     add({ dept: CEO.id, deptName: CEO.name, what: `Answer ${questions.length} open question${questions.length === 1 ? '' : 's'}${blocking ? ` (${blocking} blocking)` : ''}`,
       state: 'waiting', outputs: ['docs/decisions.md'], inputs: ['docs/open-questions.md'] });
   }
@@ -174,7 +218,9 @@ export function nowLine(product, tasks) {
 }
 
 // Each department's part in a product, across every product workflow: the documents it needs and delivers (with whether
-// each is written), what it's doing now, and its state: working, waiting, next, done or not involved.
+// each is written), what it's doing now, and its state: working, next, missing (a document it owed at an earlier stage
+// is not written), done so far, later (not involved yet) or silenced. A document only a conditional step writes (one
+// with `when`, such as the compliance review) is never owed: the app can't tell whether the condition held.
 export function departmentParts({ product, docs, tasks, workflows, org }) {
   const agents = agentsOf(org);
   const byId = new Map((workflows?.workflows || []).map(w => [w.id, w]));
@@ -184,12 +230,18 @@ export function departmentParts({ product, docs, tasks, workflows, org }) {
     parts.set(dep.id, { dept: dep.id, deptName: dep.name, active: dep.active !== false, outputs: new Map(), inputs: new Map(), tasks: [] });
   }
   const isDoc = p => p.startsWith('docs/') || p.endsWith('.md');
+  // at: the first stage that writes it; due: the first stage that must (Infinity when only conditional steps do).
+  const addOutput = (outputs, path, at, required) => {
+    const o = outputs.get(path) || { at, due: Infinity };
+    if (required) o.due = Math.min(o.due, at);
+    outputs.set(path, o);
+  };
   PRODUCT_WORKFLOWS.forEach((wid, at) => {
     for (const step of byId.get(wid)?.steps || []) {
       if (step.kind !== 'agents') continue;
       for (const id of step.agents || []) {
         const part = parts.get(agents[id]?.dept); if (!part) continue;
-        for (const w of outputsOf(step, [id])) if (isDoc(w) && !part.outputs.has(folderOf(w))) part.outputs.set(folderOf(w), at);
+        for (const w of outputsOf(step, [id])) if (isDoc(w)) addOutput(part.outputs, folderOf(w), at, !step.when);
         for (const r of step.reads || []) if (isDoc(r) && !part.inputs.has(folderOf(r))) part.inputs.set(folderOf(r), at);
       }
     }
@@ -199,19 +251,20 @@ export function departmentParts({ product, docs, tasks, workflows, org }) {
   for (const t of tasks) parts.get(t.dept)?.tasks.push(t);
   const out = [];
   for (const part of parts.values()) {
-    const outputs = [...part.outputs].map(([path, at]) => ({ path, at, written: outputState(path, docs) }));
+    const outputs = [...part.outputs].map(([path, { at, due }]) => ({ path, at, due, written: outputState(path, docs) }));
     const inputs = [...part.inputs].filter(([p]) => !part.outputs.has(p)).map(([path, at]) => ({ path, at, written: outputState(path, docs) }));
     if (!outputs.length && !inputs.length && !part.tasks.length) continue;
     const has = s => part.tasks.some(t => t.state === s);
-    const earlier = outputs.some(o => o.at < past) || has('done');
-    const state = !part.active ? 'silenced' : has('doing') ? 'working' : has('next') ? 'next' : earlier ? 'done so far' : 'later';
-    out.push({ dept: part.dept, deptName: part.deptName, state, tasks: part.tasks, outputs, inputs });
+    const earlier = outputs.some(o => o.at < past && o.written !== false) || has('done');
+    const missing = outputs.filter(o => o.due < past && o.written === false).map(o => o.path);
+    const state = !part.active ? 'silenced' : has('doing') ? 'working' : has('next') ? 'next' : missing.length ? 'missing' : earlier ? 'done so far' : 'later';
+    out.push({ dept: part.dept, deptName: part.deptName, state, tasks: part.tasks, outputs, inputs, missing });
   }
-  const order = { working: 0, next: 1, 'done so far': 2, later: 3, silenced: 4 };
+  const order = { working: 0, next: 1, missing: 2, 'done so far': 3, later: 4, silenced: 5 };
   return out.sort((a, b) => order[a.state] - order[b.state]);
 }
 
-// A video's task: who works on it at its stage (docs/studio-process.md).
+// A video's task: who works on it at its stage (docs/studio-process.md), or the CEO's approval it waits for.
 const VIDEO_WORK = {
   brief: ['content-strategist', 'Write the brief', 'brief.md'], script: ['scriptwriter', 'Write the script', 'script.md'],
   storyboard: ['video-producer', 'Storyboard and prompts', 'storyboard.md'], production: ['video-producer', 'Produce the video', 'output/'],
@@ -222,6 +275,8 @@ export function videoTasks(video, org) {
   const base = { product: video.slug, productName: video.title || video.slug, kind: 'video', key: `video:${video.slug}` };
   if (video.stage === 'awaiting-approval') return [{ ...base, dept: CEO.id, deptName: CEO.name, who: [], what: 'Approve the final cut', state: 'waiting', outputs: [], inputs: ['review.md'] }];
   if (video.stage === 'approved') return [{ ...base, dept: CEO.id, deptName: CEO.name, who: [], what: 'Post it (only you post)', state: 'waiting', outputs: [], inputs: [] }];
+  const approval = pendingApproval(video);
+  if (approval) return [{ ...base, dept: CEO.id, deptName: CEO.name, who: [], what: `Approve the ${approval}`, state: 'waiting', outputs: [], inputs: [`${approval}.md`] }];
   const w = VIDEO_WORK[video.stage];
   if (!w) return [];
   const a = agents[w[0]] || { title: w[0], dept: 'studio', deptName: 'Media Studio', active: true };

@@ -3,10 +3,11 @@ import {
   PRODUCT_PHASES, VIDEO_STAGES, PRODUCT_TYPES, AGENT_TOOLS, COMMANDS, SLUG_RE, RING_BY_STAGE,
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known, connectionProblem, setupRequest, setupTitle,
-  KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf
+  KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
+  answerTitle, answerRequest, andList
 } from './model.js';
-import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, resolvePath } from './markdown.js';
-import { productTasks, departmentParts, videoTasks, CEO, CHIEF } from './progress.js';
+import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
+import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
 
 // ---------- small helpers ----------
 const $ = id => document.getElementById(id);
@@ -81,7 +82,6 @@ const COMPANY_DOC_RE = /^(company\/.+\.md|docs\/[^/]+\.md|COMPANY\.md)$/;
 
 async function load() {
   const gh = state.gh; if (!gh) return null;
-  state.activity = new Map();
   const sync = $('sync');
   sync.textContent = 'Reading the organisation…';
   const optional = p => gh.file(p).catch(e => (e.status === 404 ? { text: '', sha: null } : Promise.reject(e)));
@@ -115,24 +115,36 @@ async function load() {
       }
     }
   });
+  // The text of a document in a product or video copy ('' when it has none).
+  const textOf = async (copy, base, rel) => {
+    const file = copy.files.find(([p]) => p === base + rel);
+    return file ? gh.blob(file[1]) : '';
+  };
   sync.textContent = 'Reading products…';
   const productList = await pool([...products.values()], 4, async copies => {
     const parsed = await Promise.all(copies.map(async c => ({ ...parseStatus(await gh.blob(c.sha)), ...c })));
-    const best = pickNewest(parsed);
+    const best = pickNewest(parsed), base = `apps/${best.slug}/`;
     let factory = {};
     if (best.factory) { try { factory = JSON.parse(await gh.blob(best.factory)); } catch { /* keep defaults */ } }
     const statuses = await pool(best.stories, 6, async s => storyStatus(await gh.blob(s)));
+    const [questions, backlog, alphaLog] = await Promise.all(['docs/open-questions.md', 'docs/backlog.md', 'docs/alpha-log.md'].map(rel => textOf(best, base, rel)));
     return {
       ...best, name: factory.name || best.slug, type: known(factory.type) || '', domain: known(factory.domain) || '',
       regulated: factory.regulated, personalData: factory.personal_data,
-      branches: copies.map(c => c.branch), storiesTotal: statuses.length, storiesDone: statuses.filter(s => s === 'done').length
+      branches: copies.map(c => c.branch), storiesTotal: statuses.length, storiesDone: statuses.filter(s => s === 'done').length,
+      questions: openQuestions(questions), backlogWritten: isWritten('docs/backlog.md', backlog), alphaLogWritten: isWritten('docs/alpha-log.md', alphaLog)
     };
   });
   const videoList = await pool([...videos.values()], 4, async copies => {
     const parsed = await Promise.all(copies.map(async c => ({ ...parseStatus(await gh.blob(c.sha)), ...c })));
-    const best = parsed.sort((a, b) => videoPhase(b.stage) - videoPhase(a.stage))[0];
-    return { ...best, title: best.title || best.slug, branches: copies.map(c => c.branch) };
+    const best = parsed.sort((a, b) => videoPhase(b.stage) - videoPhase(a.stage))[0], base = `studio/${best.slug}/`;
+    const written = {};
+    for (const rel of ['brief.md', 'script.md']) written[rel] = isWritten(rel, await textOf(best, base, rel));
+    return { ...best, title: best.title || best.slug, branches: copies.map(c => c.branch), written };
   });
+  // The last comment of each open command, to tell whether the team is waiting for the CEO's reply.
+  const openCommands = commands.filter(i => !i.pull_request && i.state === 'open');
+  await pool(openCommands, 4, async i => { i.lastComment = i.comments ? (await gh.comments(i.number).catch(() => [])).at(-1) || null : null; });
   const proposals = parseProposals(proposalsFile.text);
   const data = {
     org: JSON.parse(orgFile.text), orgSha: orgFile.sha, proposalsText: proposalsFile.text, proposalsSha: proposalsFile.sha,
@@ -141,7 +153,7 @@ async function load() {
     workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null
   };
   data.stage = companyStage(data.products);
-  data.waiting = waitingItems(data.products, data.videos, proposals);
+  data.waiting = waitingItems(data.products, data.videos, proposals, { commands: data.commands, login: state.cfg.login });
   sync.textContent = `Updated ${data.loadedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   return data;
 }
@@ -152,6 +164,7 @@ async function refresh(force = false) {
   state.loading = load();
   try {
     state.data = await state.loading;
+    state.activity = new Map(); // only now: a page shown while loading keeps the data it was drawn from
     state.org = clone(state.data.org); state.orgDirty = false; state.newFiles = {}; state.orgAsks = [];
     state.wf = state.data.workflows && clone(state.data.workflows); state.wfDirty = false; state.wfErrors = [];
   } catch (e) { $('sync').textContent = 'Not connected'; toast(errText(e), true); state.data = null; }
@@ -194,9 +207,7 @@ function viewOverview() {
   const agents = d.org.departments.flatMap(dep => dep.members.filter(m => m.kind === 'agent').map(m => [dep, m]));
   const active = agents.filter(([dep, m]) => isMemberActive(dep, m)).length;
   const maxRing = Math.max(0, ...d.products.map(p => RING_BY_STAGE[p.stage] || 0));
-  const waiting = d.waiting.map(w => el('div', { class: 'item' },
-    el('div', { class: 'what' }, w.text),
-    el('div', { class: 'row' }, ...waitingActions(w))));
+  const waiting = d.waiting.map(waitingRow);
   const openCommands = d.commands.filter(i => i.state === 'open');
   return el('div', {},
     el('p', { class: 'muted small' }, `${d.org.company || 'Company'} · ${state.cfg.owner}/${state.cfg.repo}`),
@@ -210,7 +221,7 @@ function viewOverview() {
     portfolio(),
     el('section', { class: 'section' },
       el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : 'Nothing is waiting for you'),
-      ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'All gates, videos and proposals are decided.')])),
+      ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')])),
     el('section', { class: 'section' },
       el('h2', {}, `Pull requests to review: ${d.pulls.length}`),
       ...(d.pulls.length ? d.pulls.map(pr => el('div', { class: 'item' },
@@ -224,7 +235,15 @@ function viewOverview() {
       ...(openCommands.length ? openCommands.slice(0, 5).map(commandRow) : [el('p', { class: 'muted' }, 'No open commands.')])));
 }
 
+function waitingRow(w) {
+  return el('div', { class: 'item' }, el('div', { class: 'what' }, w.text), el('div', { class: 'row' }, ...waitingActions(w)));
+}
+
+// Items you act on in another page link there (the product, video or conversation).
+const OPEN_LABEL = { questions: 'Answer…', backlog: 'Review the backlog', alpha: 'Open the product', testers: 'Open the product', 'video-step': 'Read it', post: 'Open the video', reply: 'Reply' };
+
 function waitingActions(w) {
+  if (w.href) return [el('a', { class: 'buttonlike small', href: w.href }, OPEN_LABEL[w.kind] || 'Open')];
   if (w.kind === 'gate') {
     const gate = waitingGate(w.product.stage);
     return [el('button', { class: 'small', type: 'button', onclick: e => {
@@ -523,7 +542,6 @@ function readBlob(sha) {
   if (!blobCache.has(sha)) blobCache.set(sha, state.gh.blob(sha).catch(e => { blobCache.delete(sha); throw e; }));
   return blobCache.get(sha);
 }
-const docHref = (branch, path, hash = '') => `#doc?${new URLSearchParams({ b: branch, p: path, ...(hash ? { h: hash } : {}) })}`;
 const plain = md => md.replace(/<!--[\s\S]*?-->/g, '').replace(/[*_`#>|]/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\s+/g, ' ').trim();
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 // Main documents start with a Summary (docs/process.md, "Lean documents"); one still showing the template's is not written yet.
@@ -565,7 +583,7 @@ function viewProduct(slug) {
     now.replaceChildren(...nowCard(p, a));
     depts.replaceChildren(...(a.parts.length ? a.parts.map(part => departmentCard(p, a, part)) : [el('p', { class: 'muted' }, 'No department has work on it.')]));
     stage.replaceChildren(stageSteps(p, a));
-  }).catch(e => now.replaceChildren(el('p', { class: 'bad' }, `Could not read it: ${errText(e)}`)));
+  }).catch(e => { for (const box of [now, depts, stage]) box.replaceChildren(el('p', { class: 'bad' }, `Could not read it: ${errText(e)}. Press Refresh to try again.`)); });
   return el('div', {},
     backLink('#projects', 'Projects'),
     el('div', { class: 'spread' }, el('h1', {}, p.name), el('span', { class: `pill${(RING_BY_STAGE[p.stage] || 0) > 1 ? ' acc' : ''}` }, ringName(d, RING_BY_STAGE[p.stage] || 0))),
@@ -588,13 +606,14 @@ function viewProduct(slug) {
 
 // ---------- Activity: who is working on what (js/progress.js) ----------
 function activityFor(p) {
-  if (state.activity.has(p.slug)) return state.activity.get(p.slug);
+  const cache = state.activity; // the cache of the data p comes from (refresh starts a new one)
+  if (cache.has(p.slug)) return cache.get(p.slug);
   const run = (async () => {
     const base = `apps/${p.slug}/`, files = p.files || [];
     const docs = new Map();
     await pool(files, 6, async ([path, sha]) => {
       const rel = path.slice(base.length);
-      docs.set(rel, { written: MAIN_DOC_RE.test(path) ? Boolean(summaryOf(await readBlob(sha))) : true, sha, path });
+      docs.set(rel, { written: isWritten(rel, await readBlob(sha)), sha, path });
     });
     const storyFiles = files.filter(([path]) => /\/docs\/stories\/STORY-/.test(path));
     const stories = (await pool(storyFiles, 6, async ([path, sha]) => ({ ...parseStory(await readBlob(sha), path), path })))
@@ -605,13 +624,16 @@ function activityFor(p) {
     const result = productTasks(args);
     return { ...result, docs, stories, questions, parts: departmentParts({ ...args, tasks: result.tasks }) };
   })();
-  state.activity.set(p.slug, run);
-  run.catch(() => state.activity.delete(p.slug));
+  cache.set(p.slug, run);
+  run.catch(() => cache.delete(p.slug));
   return run;
 }
 
-const STATE_LABEL = { doing: 'Doing', waiting: 'Waiting for you', next: 'Next', 'if needed': 'If needed', done: 'Done', skipped: 'Skipped' };
+const STATE_LABEL = { doing: 'Doing', waiting: 'Waiting for you', blocked: 'Blocked', next: 'Next', 'if needed': 'If needed', done: 'Done', skipped: 'Skipped' };
 const DEPT_STATE = { working: 'Working on it', next: 'Up next', 'done so far': 'Done so far', later: 'Later', silenced: 'Silenced' };
+// A document's short name: "ux.md", or "adr/" for a folder.
+const shortName = path => `${path.split('/').filter(Boolean).pop()}${path.endsWith('/') ? '/' : ''}`;
+const silencedNames = t => andList(t.who.map(w => w.title));
 
 function nowCard(p, a) {
   const doing = a.tasks.filter(t => t.state === 'doing'), waiting = a.tasks.filter(t => t.state === 'waiting');
@@ -625,27 +647,48 @@ function nowCard(p, a) {
       stories.length ? el('div', {}, el('span', { class: 'muted small' }, 'Stories'), el('b', {}, `${done} of ${stories.length} done${p.currentStory ? ` · now ${p.currentStory}${p.round ? ` (round ${p.round.n} of ${p.round.max})` : ''}` : ''}`)) : null,
       a.questions.length ? el('div', {}, el('span', { class: 'muted small' }, 'Open questions'),
         el('a', { href: docHref(p.branch, `apps/${p.slug}/docs/open-questions.md`) }, `${a.questions.length}${a.questions.some(q => q.blocking) ? ` (${a.questions.filter(q => q.blocking).length} blocking)` : ''}`)) : null,
-      p.lastLog ? el('div', {}, el('span', { class: 'muted small' }, 'Latest'), el('span', {}, `${p.lastLog.date}: ${p.lastLog.text}`)) : null)
+      p.lastLog ? el('div', {}, el('span', { class: 'muted small' }, 'Latest'), el('span', {}, `${p.lastLog.date}: ${p.lastLog.text}`)) : null),
+    a.questions.length ? el('div', { class: 'questions' },
+      el('h3', {}, `The team asks you (${a.questions.length})`),
+      el('ul', {}, a.questions.map(q => el('li', {},
+        el('div', {}, el('b', {}, `${q.id} `), q.blocking ? el('span', { class: 'pill acc' }, 'Blocking') : null, ' ', q.title),
+        el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, 'Answer…'))))) : null
   ];
+}
+
+// Answer one open question: sent to the Chief of Staff as a command, who records it in decisions.md and continues.
+function answerDialog(p, q) {
+  const text = el('textarea', { id: 'answer-text', style: 'min-height:120px', placeholder: 'Your answer in plain words, e.g. “(b): no reminders in the alpha.”' });
+  openDialog(close => [
+    el('h2', {}, `Answer ${q.id} for ${p.name}`),
+    el('p', {}, el('b', {}, q.title)),
+    q.details ? mdBlock(q.details, p.branch, `apps/${p.slug}/docs/open-questions.md`) : null,
+    el('label', {}, 'Your answer', text),
+    el('p', { class: 'muted small' }, 'The Chief of Staff writes it into the product’s decisions and continues the work.'),
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: async e => {
+        if (!text.value.trim()) { toast('Write your answer first.', true); return; }
+        if (await sendCommand(answerTitle(p.slug, q), answerRequest(p.slug, q, text.value), e.currentTarget)) close();
+      } }, 'Send'))
+  ]);
 }
 
 // A link to one of the product's documents, marked written or not yet.
 function docChip(p, a, path) {
-  const rel = path, abs = `apps/${p.slug}/${path}`;
-  const folder = path.endsWith('/');
-  const written = folder ? [...a.docs].some(([r, x]) => r.startsWith(path) && x.written) : a.docs.get(path)?.written;
-  const label = folder ? `${path.split('/').filter(Boolean).pop()}/` : path.split('/').pop();
-  const href = folder ? `#product-${encodeURIComponent(p.slug)}` : docHref(p.branch, abs);
+  const written = outputState(path, a.docs), label = shortName(path);
+  const href = path.endsWith('/') ? `#product-${encodeURIComponent(p.slug)}` : docHref(p.branch, `apps/${p.slug}/${path}`);
   return el('a', { class: `doc-chip${written ? ' ok' : ''}`, href, title: written ? 'Written' : 'Not written yet' },
     el('span', { 'aria-hidden': 'true' }, written ? '✓ ' : '○ '), label, el('span', { class: 'sr' }, written ? ' (written)' : ' (not written yet)'));
 }
 
 function departmentCard(p, a, part) {
-  const current = part.tasks.filter(t => ['doing', 'next', 'waiting'].includes(t.state));
+  const current = part.tasks.filter(t => ['doing', 'blocked', 'next', 'waiting'].includes(t.state));
+  const pill = part.state === 'missing' ? el('span', { class: 'pill warn' }, `Missing: ${part.missing.map(shortName).join(', ')}`)
+    : el('span', { class: 'pill' }, DEPT_STATE[part.state] || part.state);
   return el('div', { class: `card dept s-${part.state.replace(/\s+/g, '-')}` },
-    el('div', { class: 'spread head' }, el('h3', {}, part.deptName), el('span', { class: 'pill' }, DEPT_STATE[part.state] || part.state)),
+    el('div', { class: 'spread head' }, el('h3', {}, part.deptName), pill),
     current.length ? el('ul', { class: 'tasks' }, current.map(t => el('li', {},
-      el('span', { class: `tstate t-${t.state.replace(/\s+/g, '-')}` }, STATE_LABEL[t.state] || t.state), ' ', el('b', {}, t.what),
+      el('span', { class: `tstate t-${t.state.replace(/\s+/g, '-')}` }, t.state === 'blocked' ? `Silenced: ${silencedNames(t)}` : STATE_LABEL[t.state] || t.state), ' ', el('b', {}, t.what),
       t.who.length ? el('div', { class: 'muted small' }, t.who.map(w => `${w.title}${w.active === false ? ' (silenced)' : ''}`).join(', ')) : null)))
       : el('p', { class: 'muted small' }, part.state === 'later' ? 'Nothing yet at this stage.' : 'Nothing in progress.'),
     part.inputs.length ? el('div', { class: 'io' }, el('span', { class: 'muted small' }, 'Needs'), el('div', { class: 'chips mini' }, part.inputs.map(x => docChip(p, a, x.path)))) : null,
@@ -727,21 +770,26 @@ function viewBoard() {
   filter.addEventListener('change', () => { state.boardFilter = filter.value; route(); });
   const next = el('input', { type: 'checkbox', id: 'board-next' }); next.checked = state.boardNext;
   next.addEventListener('change', () => { state.boardNext = next.checked; route(); });
-  Promise.all(d.products.map(p => activityFor(p).then(a => a.tasks).catch(() => []))).then(lists => {
-    const tasks = [...lists.flat(), ...d.videos.flatMap(v => videoTasks(v, d.org))]
+  const unreadable = [];
+  Promise.all(d.products.map(p => activityFor(p).then(a => a.tasks).catch(e => { unreadable.push(`Could not read ${p.name}: ${errText(e)}. Press Refresh to try again.`); return []; }))).then(lists => {
+    // Work whose people are all silenced waits for you: only you can bring them back.
+    const blocked = t => (t.state === 'blocked' ? { ...t, dept: CEO.id, label: `Blocked: ${silencedNames(t)} ${t.who.length > 1 ? 'are' : 'is'} silenced` } : t);
+    const tasks = [...lists.flat().map(blocked), ...d.videos.flatMap(v => videoTasks(v, d.org))]
       .filter(t => state.boardFilter === 'all' || t.product === state.boardFilter)
-      .filter(t => t.state === 'doing' || t.state === 'waiting' || (state.boardNext && t.state === 'next'));
+      .filter(t => ['doing', 'waiting', 'blocked'].includes(t.state) || (state.boardNext && t.state === 'next'));
     const columns = [CEO, ...d.org.departments.filter(x => x.id !== 'executive').map(x => ({ id: x.id, name: x.name, active: x.active !== false })), CHIEF];
     const shown = columns.filter(c => tasks.some(t => t.dept === c.id));
     board.replaceChildren(...(shown.length ? shown.map(c => {
-      const mine = tasks.filter(t => t.dept === c.id).sort((a, b) => ['waiting', 'doing', 'next'].indexOf(a.state) - ['waiting', 'doing', 'next'].indexOf(b.state));
+      const order = ['waiting', 'blocked', 'doing', 'next'];
+      const mine = tasks.filter(t => t.dept === c.id).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state));
       return el('div', { class: `bcol${c.active === false ? ' off' : ''}` },
         el('h3', {}, c.name, el('span', { class: 'muted small' }, ` ${mine.length}`)),
         mine.map(t => el('a', { class: `bcard t-${t.state.replace(/\s+/g, '-')}`, href: t.kind === 'video' ? `#video-${encodeURIComponent(t.product)}` : `#product-${encodeURIComponent(t.product)}` },
           el('span', { class: 'muted small' }, t.productName), el('b', {}, t.what),
           t.who.length ? el('span', { class: 'small' }, t.who.map(w => w.title).join(', ')) : null,
-          el('span', { class: `tstate t-${t.state.replace(/\s+/g, '-')}` }, STATE_LABEL[t.state] || t.state))));
+          el('span', { class: `tstate t-${t.state.replace(/\s+/g, '-')}` }, t.label || STATE_LABEL[t.state] || t.state))));
     }) : [el('p', { class: 'muted' }, 'Nothing in progress. Send “Next step” on a product to get the team going.')]));
+    board.prepend(...unreadable.map(text => el('p', { class: 'bad' }, text)));
   });
   return el('div', {},
     el('div', { class: 'spread' }, el('h1', {}, 'Board'),
@@ -783,20 +831,10 @@ async function fillRequirements(p, groups, box) {
   }
 }
 
-// Links inside a document: other documents open here; anything else on GitHub (or the web).
-function linkFor(branch, docPath) {
-  return href => {
-    if (/^(https?:|mailto:)/i.test(href)) return { href, external: true };
-    if (href.startsWith('#')) return { anchor: href.slice(1) };
-    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return null; // javascript:, data: and other schemes are not links
-    const { path, hash } = resolvePath(docPath, href);
-    if (path.endsWith('.md')) return { href: docHref(branch, path, hash) };
-    return { href: `https://github.com/${state.cfg.owner}/${state.cfg.repo}/blob/${encodeURIComponent(branch)}/${path}`, external: true };
-  };
-}
+// Links inside a document: other documents open here; anything else on GitHub (or the web). See linkFor in markdown.js.
 function mdBlock(md, branch, docPath) {
   const box = el('div', { class: 'md' });
-  box.innerHTML = renderMarkdown(md, { link: linkFor(branch, docPath) }); // renderMarkdown escapes all text
+  box.innerHTML = renderMarkdown(md, { link: linkFor(state.cfg, branch, docPath) }); // renderMarkdown escapes all text
   box.addEventListener('click', e => {
     const a = e.target.closest('a[data-anchor]'); if (!a) return;
     e.preventDefault();
@@ -806,7 +844,7 @@ function mdBlock(md, branch, docPath) {
 }
 function inlineMd(text, branch, docPath) {
   const span = el('span', {});
-  span.innerHTML = renderMarkdown(text, { link: linkFor(branch, docPath) }).replace(/^<p>|<\/p>$/g, '');
+  span.innerHTML = renderMarkdown(text, { link: linkFor(state.cfg, branch, docPath) }).replace(/^<p>|<\/p>$/g, '');
   return span;
 }
 

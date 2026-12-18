@@ -56,7 +56,8 @@ export class GitHub {
 
   async blob(sha) {
     if (!this.blobCache.has(sha)) {
-      this.blobCache.set(sha, this.get(`/git/blobs/${sha}`).then(b => fromBase64(b.content)));
+      // A failed read is not kept, so Refresh tries again.
+      this.blobCache.set(sha, this.get(`/git/blobs/${sha}`).then(b => fromBase64(b.content), e => { this.blobCache.delete(sha); throw e; }));
     }
     return this.blobCache.get(sha);
   }

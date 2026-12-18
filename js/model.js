@@ -42,11 +42,19 @@ export function parseStatus(text) {
   const dates = [...text.matchAll(/^\s*-\s*(\d{4}-\d{2}-\d{2})\b/gm)].map(m => m[1]).sort();
   const title = (/^#\s+(?:Status\s+[—-]\s+)?(.+?)\s*$/m.exec(text) || [])[1] || '';
   return {
-    stage, gates, title, lastDate: dates.at(-1) || '',
+    stage, gates, approvals: ceoApprovals(text), title, lastDate: dates.at(-1) || '',
     ring: field(text, 'Release ring'), owner: field(text, 'Owner session'), branch: field(text, 'Branch'),
     idea: field(text, 'Idea'), platform: known(field(text, 'Platform')), product: known(field(text, 'Product')),
     ...currentStory(text), lastLog: lastLogEntry(text)
   };
+}
+
+// A video's "## CEO approvals" table: "| Brief | approved | 2026-12-12 | |" → { step: 'Brief', status: 'approved', date }.
+function ceoApprovals(text) {
+  const sec = (/^##\s+CEO approvals\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/m.exec(text) || [])[1] || '';
+  return [...sec.matchAll(/^\|\s*([^|]+?)\s*\|\s*([a-z-]+)\s*\|\s*([^|]*)\|/gim)]
+    .filter(([, step]) => !/^(step|-+)$/i.test(step))
+    .map(([, step, status, date]) => ({ step, status: status.toLowerCase(), date: date.trim() }));
 }
 
 // "## Current story" in a product's status.md: "STORY-004 (test baseline SHA: abc, build round: 2/3)", or "_none_".
@@ -64,10 +72,14 @@ function lastLogEntry(text) {
   return last ? { date: last[1], text: last[2] } : null;
 }
 
-// Open questions in open-questions.md (or a video's status.md): "## Q-007 [blocking] Who can delete a shared list?"
+// Open questions in open-questions.md (or a video's status.md): "## Q-007 [blocking] Who can delete a shared list?",
+// with the text under the heading (the options and the team's recommendation) as details.
 export function openQuestions(text) {
-  return [...String(text || '').matchAll(/^#{2,3}\s+(Q-\d+)\s*(\[blocking\])?\s*(.*)$/gim)]
-    .map(([, id, blocking, title]) => ({ id, blocking: Boolean(blocking), title: title.trim() }));
+  const src = String(text || '');
+  return [...src.matchAll(/^#{2,3}\s+(Q-\d+)\s*(\[blocking\])?\s*(.*)$/gim)].map(m => ({
+    id: m[1], blocking: Boolean(m[2]), title: m[3].trim(),
+    details: src.slice(m.index + m[0].length).split(/^#{1,6}\s/m)[0].trim()
+  }));
 }
 
 export function storyStatus(text) {
@@ -177,12 +189,53 @@ export function removeMember(org, id) {
   return { ...org, departments: org.departments.map(d => ({ ...d, members: d.members.filter(m => m.id !== id) })) };
 }
 
-export function waitingItems(products, videos, proposals) {
+// The approval a video waits for at its current step, from its status.md "CEO approvals" table: 'brief' or 'script'
+// once that document is written and its approval is still pending, else ''. video.written: { 'brief.md': bool, … }.
+const STEP_APPROVALS = { brief: ['brief', 'brief.md'], script: ['script', 'script.md'] };
+export function pendingApproval(video) {
+  const [step, file] = STEP_APPROVALS[video.stage] || [];
+  if (!step || !video.written?.[file]) return '';
+  return (video.approvals || []).some(a => a.step.toLowerCase() === step && a.status === 'pending') ? step : '';
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+// Everything that waits for the CEO, in one list. products[i] also carries what load() reads from its live branch:
+// questions (its open questions), backlogWritten and alphaLogWritten. commands: the factory-command issues, each with
+// its lastComment; login: the CEO's GitHub login (an issue's author when unknown: the app opens them for the CEO).
+export function waitingItems(products, videos, proposals, { commands = [], login = '' } = {}) {
+  const product = (kind, p, text) => ({ kind, product: p, href: `#product-${encodeURIComponent(p.slug)}`, text });
+  const video = (kind, v, text) => ({ kind, video: v, href: `#video-${encodeURIComponent(v.slug)}`, text });
+  const asked = p => {
+    const blocking = p.questions.filter(q => q.blocking).length;
+    return `Answer ${plural(p.questions.length, 'question')} for ${p.name}${blocking ? ` (${blocking} blocking)` : ''}`;
+  };
+  const theirs = i => i.state === 'open' && i.lastComment && i.lastComment.user?.login !== (login || i.user?.login);
   return [
     ...products.filter(p => waitingGate(p.stage)).map(p => ({ kind: 'gate', product: p, text: `${p.name}: approve gate ${waitingGate(p.stage)}` })),
+    ...products.filter(p => p.questions?.length).map(p => product('questions', p, asked(p))),
+    ...products.filter(p => p.stage === 'plan' && p.backlogWritten).map(p => product('backlog', p, `Approve the backlog for ${p.name}`)),
+    ...products.filter(p => p.stage === 'internal-alpha' && !p.alphaLogWritten).map(p => product('alpha', p, `Try ${p.name} and note it in the alpha log`)),
+    ...products.filter(p => p.stage === 'external-testing').map(p => product('testers', p, `Invite testers for ${p.name}`)),
     ...videos.filter(v => v.stage === 'awaiting-approval').map(v => ({ kind: 'video', video: v, text: `Video ${v.title}: approve the final cut` })),
-    ...proposals.filter(p => p.status === 'pending').map(p => ({ kind: 'proposal', proposal: p, text: `${p.id} (${p.department}): ${p.title}` }))
+    ...videos.filter(v => pendingApproval(v)).map(v => video('video-step', v, `Video ${v.title}: approve the ${pendingApproval(v)}`)),
+    ...videos.filter(v => v.stage === 'approved').map(v => video('post', v, `Video ${v.title}: post it (only you post)`)),
+    ...proposals.filter(p => p.status === 'pending').map(p => ({ kind: 'proposal', proposal: p, text: `${p.id} (${p.department}): ${p.title}` })),
+    ...commands.filter(theirs).map(i => ({ kind: 'reply', issue: i, href: `#thread-${i.number}`, text: `Reply to the team: ${i.title.replace(/^\[factory\]\s*/, '')}` }))
   ];
+}
+
+const quote = text => String(text).trim().split('\n').map(l => `> ${l}`.trimEnd()).join('\n');
+
+// The CEO answers one open question in the app: a command for the Chief of Staff, who records it and goes on.
+export const answerTitle = (slug, q) => `[factory] Answer ${q.id} for ${slug}`;
+export function answerRequest(slug, q, answer) {
+  return [
+    `I, the CEO, answer ${q.id} for product \`${slug}\`.`, '',
+    `Question: ${q.title}`, '',
+    'My answer:', '', quote(answer), '',
+    `Chief of Staff: move ${q.id} from open-questions.md to decisions.md as one line, then continue with the product's next step.`
+  ].join('\n');
 }
 
 // Commands the CEO can send to the team (become GitHub issues for the factory-command workflow).
@@ -203,9 +256,8 @@ export const COMMANDS = [
 // about: what the request is about, e.g. [{ kind: 'agent', id: 'developer', name: 'Developer' }].
 const ABOUT_KIND = { department: 'Department', agent: 'Agent', workflow: 'Workflow', step: 'Step' };
 export function setupRequest(request, about = []) {
-  const quote = String(request).trim().split('\n').map(l => `> ${l}`.trimEnd()).join('\n');
   const lines = [
-    'Run the `/change-setup` skill (.claude/skills/change-setup/SKILL.md) for this change I, the CEO, want:', '', quote
+    'Run the `/change-setup` skill (.claude/skills/change-setup/SKILL.md) for this change I, the CEO, want:', '', quote(request)
   ];
   if (about.length) lines.push('', 'It is about:', ...about.map(a => `- ${ABOUT_KIND[a.kind] || a.kind}: ${a.name ? `${a.name} ` : ''}(\`${a.id}\`)`));
   lines.push('', 'Keep the company rules, update every file involved, and open a pull request for me to merge.');
@@ -228,7 +280,7 @@ export const KIND_HELP = {
   workflow: 'Another workflow runs here from start to finish, then this one continues.'
 };
 
-const andList = xs => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
+export const andList = xs => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
 function fileName(p) {
   const parts = p.split('/').filter(Boolean);
   if (p.endsWith('/')) return `the ${parts.pop()} folder`;
