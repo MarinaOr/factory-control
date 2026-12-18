@@ -38,42 +38,63 @@ refs.set('main', putCommit(putTree(main), [], 'seed'));
 
 const render = (dir, dest, values) => Object.fromEntries([...filesAt('main')].filter(([p]) => p.startsWith(dir + '/'))
   .map(([p, s]) => [dest + p.slice(dir.length), Object.entries(values).reduce((t, [k, v]) => t.split(`{{${k}}}`).join(v), blobs.get(s))]));
+const NAMES = { 'tidy-tasks': 'Tidy Tasks', 'recipe-planner': 'Recipe Planner', 'budget-buddy': 'Budget Buddy' };
 const product = (slug, idea, stage, type, stories = []) => {
   const f = render('templates/app', `apps/${slug}`, { APP_SLUG: slug, APP_IDEA: idea, DATE: '2026-12-10' });
   f[`apps/${slug}/docs/status.md`] = f[`apps/${slug}/docs/status.md`].replace('- **Stage:** discover', `- **Stage:** ${stage}`);
-  const fj = JSON.parse(f[`apps/${slug}/factory.json`]); Object.assign(fj, { name: slug === 'pureskin' ? 'PureSkin' : 'Recipe Planner', type, domain: 'consumer' });
+  const fj = JSON.parse(f[`apps/${slug}/factory.json`]); Object.assign(fj, { name: NAMES[slug], type, domain: 'consumer' });
   f[`apps/${slug}/factory.json`] = JSON.stringify(fj, null, 2);
   stories.forEach((st, i) => { f[`apps/${slug}/docs/stories/STORY-00${i + 1}.md`] = `# STORY-00${i + 1}\n- **Status:** ${st}\n`; });
   return f;
 };
-// PureSkin: an older copy on main, the live copy on a session branch.
-branchFrom('main', 'main', { ...product('pureskin', 'Skin care tracker', 'discover', 'mobile app'),
-  ...render('templates/video', 'studio/launch-teaser', { VIDEO_SLUG: 'launch-teaser', VIDEO_IDEA: 'A teaser for PureSkin', DATE: '2026-12-11' }),
+const video = (slug, idea, stage, files = {}) => {
+  const f = render('templates/video', `studio/${slug}`, { VIDEO_SLUG: slug, VIDEO_IDEA: idea, DATE: '2026-12-11' });
+  f[`studio/${slug}/status.md`] = f[`studio/${slug}/status.md`].replace('- **Stage:** brief', `- **Stage:** ${stage}`);
+  for (const [name, edit] of Object.entries(files)) f[`studio/${slug}/${name}`] = edit(f[`studio/${slug}/${name}`]);
+  return f;
+};
+const summary = (text, s) => text.replace(/## Summary\n[^\n]*\n/, `## Summary\n${s}\n`);
+// Tidy Tasks (a made-up demo product): an older copy on main, the live copy on a session branch.
+// Budget Buddy: a new product in Discover, on main only. Recipe Planner waits for gate G1.
+// Videos: launch-teaser waits for the final cut; how-to-share has its script written and waits for the CEO to approve it.
+branchFrom('main', 'main', { ...product('tidy-tasks', 'A shared to-do list for small households', 'discover', 'mobile app'),
+  ...product('budget-buddy', 'Split shared bills between flatmates', 'discover', 'CLI'),
+  ...render('templates/video', 'studio/launch-teaser', { VIDEO_SLUG: 'launch-teaser', VIDEO_IDEA: 'A teaser for Tidy Tasks', DATE: '2026-12-11' }),
+  ...video('how-to-share', 'How to share a list with your flatmates', 'script', {
+    'status.md': t => t.replace('| Brief | pending | | |', '| Brief | approved | 2026-12-12 | |'),
+    'brief.md': t => t.replace('- **Objective (one):**', '- **Objective (one):** Show how to share a list in 20 seconds').replace('- **Audience:**', '- **Audience:** Flatmates'),
+    'script.md': t => t.replace('1.\n2.\n3.', '1. Who took the bins out?\n2. One list, no arguments.\n3. Chores, shared fairly.')
+      .replace('| 0–2 s | | | |', '| 0–2 s | A full bin | Who took the bins out? | One list for the whole flat |') }),
   'company/proposals.md': textAt('main', 'company/proposals.md').trimEnd() + '\n\n## P-001 · finance · Keep CI on the free tier\n- Status: pending\n- Proposed by: finance-controller · 2026-12-12\n- Proposal: stay within 2,000 free minutes\n- Decision: _CEO, YYYY-MM-DD, and any conditions_\n' }, 'seed products');
 { const s = textAt('main', 'studio/launch-teaser/status.md').replace('- **Stage:** brief', '- **Stage:** awaiting-approval'); branchFrom('main', 'main', { 'studio/launch-teaser/status.md': s }, 'video'); }
-branchFrom('main', 'claude/kind-ritchie', product('pureskin', 'Skin care tracker', 'plan', 'mobile app', ['done', 'ready', 'draft']), 'pureskin plan');
-// The live PureSkin copy has a written PRD and stories, as the product owner and project manager would leave them.
+branchFrom('main', 'claude/kind-ritchie', product('tidy-tasks', 'A shared to-do list for small households', 'plan', 'mobile app', ['done', 'ready', 'draft']), 'tidy-tasks plan');
+// The live Tidy Tasks copy has a written PRD, backlog and stories, as the product owner and project manager would leave them.
+// Its ux.md and architecture.md are still the templates (a process breach the cockpit must show).
 branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', {
-  'apps/pureskin/docs/prd.md': textAt('claude/kind-ritchie', 'apps/pureskin/docs/prd.md')
-    .replace(/## Summary\n[^\n]*\n/, '## Summary\nPureSkin helps people with **sensitive skin** track products and reactions. Must scope: a product diary and a reaction log. See [the market](market.md) and [requirements](#5-functional-requirements).\n')
-    .replace('| FR-1 | The system shall … | E1 | Must |', '| FR-1 | The user can log a product with its ingredients | E1 | Must |\n| FR-2 | The user can record a skin reaction <script>window.__pwned = 1</script> | E1 | Must |'),
-  'apps/pureskin/docs/open-questions.md': textAt('claude/kind-ritchie', 'apps/pureskin/docs/open-questions.md').trimEnd() +
-    '\n\n## Q-001 [blocking] Should the alpha include photos?\n(a) yes (b) no. Recommendation: (b).\n',
-  'apps/pureskin/docs/stories/STORY-001.md': '# STORY-001: Log a product\n\n- **Status:** done\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty diary, when I add "Calm Cream", then it is listed with today\'s date.\n- **AC-001-2:** Given a product, when I add ingredients, then they are saved.\n'
-}, 'pureskin prd');
+  'apps/tidy-tasks/docs/prd.md': summary(textAt('claude/kind-ritchie', 'apps/tidy-tasks/docs/prd.md'),
+    'Tidy Tasks helps **small households** share one to-do list. Must scope: a shared list and due dates. See [the market](market.md) and [requirements](#5-functional-requirements).')
+    .replace('| FR-1 | The system shall … | E1 | Must |', '| FR-1 | The user can add a task with a due date | E1 | Must |\n| FR-2 | The user can share the list <img src=x onerror="window.__pwned=1"> | E1 | Must |'),
+  'apps/tidy-tasks/docs/open-questions.md': textAt('claude/kind-ritchie', 'apps/tidy-tasks/docs/open-questions.md').trimEnd() +
+    '\n\n## Q-001 [blocking] Should the alpha include reminders?\n(a) yes (b) no. Recommendation: (b).\n',
+  'apps/tidy-tasks/docs/backlog.md': textAt('claude/kind-ritchie', 'apps/tidy-tasks/docs/backlog.md').replace('|---|---|---|---|---|---|\n',
+    '|---|---|---|---|---|---|\n| 1 | STORY-001 Add a task | S | done | ok | ok |\n| 2 | STORY-002 Share the list | M | ready | | |\n| 3 | STORY-003 Due dates | S | draft | | |\n'),
+  'apps/tidy-tasks/docs/stories/STORY-001.md': '# STORY-001: Add a task\n\n- **Status:** done\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty list, when I add "Buy milk", then it is listed with today\'s date.\n- **AC-001-2:** Given a task, when I set a due date, then it is saved.\n'
+}, 'tidy-tasks prd');
 branchFrom('main', 'app/recipe-planner', product('recipe-planner', 'Plan weekly meals from what is in the fridge', 'awaiting-G1', 'web app'), 'recipe');
 branchFrom('main', 'feature/ignored', { 'apps/ghost/docs/status.md': '- **Stage:** build\n' }, 'not scanned');
 
 // ---------- fake GitHub API ----------
 const labels = new Set(), issues = [], comments = new Map(), merged = [];
-issues.push({ number: 3, title: '[factory] Next step for pureskin', body: 'Run the /factory skill for pureskin.', state: 'open', labels: [{ name: 'factory-command' }],
+issues.push({ number: 3, title: '[factory] Next step for tidy-tasks', body: 'Run the /factory skill for tidy-tasks.', state: 'open', labels: [{ name: 'factory-command' }],
   user: { login: 'ceo' }, comments: 1, created_at: '2026-12-15T09:00:00Z', updated_at: '2026-12-15T09:20:00Z', html_url: 'https://github.com/o/Factory/issues/3' });
-comments.set(3, [{ user: { login: 'claude[bot]' }, body: 'Question 1: should the alpha include photos? (a) yes (b) no. Recommendation: (b).', updated_at: '2026-12-15T09:20:00Z' }]);
+comments.set(3, [{ user: { login: 'claude[bot]' }, body: 'Question 1: should the alpha include reminders? (a) yes (b) no. Recommendation: (b).', updated_at: '2026-12-15T09:20:00Z' }]);
 labels.add('factory-command');
-const pulls = [{ number: 5, title: 'feat(pureskin): plan stage', state: 'open', mergeable: true, head: { ref: 'claude/kind-ritchie', sha: 'abc' }, base: { ref: 'main' },
+const pulls = [{ number: 5, title: 'feat(tidy-tasks): plan stage', state: 'open', mergeable: true, head: { ref: 'claude/kind-ritchie', sha: 'abc' }, base: { ref: 'main' },
   user: { login: 'claude[bot]' }, html_url: 'https://github.com/o/Factory/pull/5' }];
 const b64 = t => Buffer.from(t, 'utf8').toString('base64');
 const calls = [];
+// Test controls: blobs that answer 500, and a delay on reading branch trees (to load slowly on purpose).
+const failBlobs = new Set(), slow = { trees: 0 };
 
 function api(method, path, query, body) {
   const R = '/repos/o/Factory';
@@ -86,6 +107,7 @@ function api(method, path, query, body) {
     const t = treeOf(m[1]); if (!t) return [404, { message: 'Not Found' }];
     return [200, { sha: t, tree: [...trees.get(t)].map(([path, sha]) => ({ path, sha, type: 'blob', mode: '100644' })) }];
   }
+  if ((m = /^\/git\/blobs\/(\w+)$/.exec(p)) && failBlobs.has(m[1])) return [500, { message: 'Server Error' }];
   if ((m = /^\/git\/blobs\/(\w+)$/.exec(p))) return blobs.has(m[1]) ? [200, { content: b64(blobs.get(m[1])), encoding: 'base64' }] : [404, {}];
   if ((m = /^\/contents\/(.+)$/.exec(p))) {
     const s = filesAt(query.get('ref') || 'main').get(m[1]);
@@ -147,6 +169,7 @@ async function newPage(opts) {
   await ctx.route('https://api.github.com/**', async route => {
     const req = route.request(), u = new URL(req.url());
     assert.equal(req.headers().authorization, 'Bearer github_pat_TEST');
+    if (slow.trees && /\/git\/trees\//.test(u.pathname)) await new Promise(r => setTimeout(r, slow.trees));
     const [status, json] = api(req.method(), u.pathname, u.searchParams, req.postData() ? JSON.parse(req.postData()) : null);
     await route.fulfill({ status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(json) });
   });
@@ -157,6 +180,12 @@ async function newPage(opts) {
   return page;
 }
 const step = async (name, fn) => { process.stdout.write(`- ${name} … `); await fn(); console.log('ok'); };
+// The items of the Overview's "Waiting for you" section.
+const waitingList = pg => pg.locator('section.section', { has: pg.getByRole('heading', { name: /^(Waiting for you: \d+|Nothing is waiting for you)$/ }) }).locator('.item');
+// A product page section by its heading ("Now", "Departments on it", "This stage, step by step").
+const section = (pg, name) => pg.locator('section.section', { has: pg.getByRole('heading', { name, exact: true, level: 2 }) });
+const deptCard = (pg, name) => pg.locator('.card.dept', { has: pg.getByRole('heading', { name, exact: true }) });
+const until = async (fn, what, ms = 10000) => { const end = Date.now() + ms; while (!fn()) { if (Date.now() > end) throw new Error(`timed out: ${what}`); await new Promise(r => setTimeout(r, 50)); } };
 
 const page = await newPage({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 2 });
 await page.goto(URL0);
@@ -183,50 +212,69 @@ await step('overview shows stage, waiting items, PRs and threads', async () => {
   await page.getByText('Recipe Planner: approve gate G1').waitFor();
   await page.getByText('Video launch-teaser: approve the final cut').waitFor();
   await page.getByText('P-001 (finance): Keep CI on the free tier').waitFor();
-  await page.getByText('feat(pureskin): plan stage').waitFor();
-  await page.getByText('Next step for pureskin').waitFor();
+  await page.getByText('feat(tidy-tasks): plan stage').waitFor();
+  await page.locator('a.item', { hasText: 'Next step for tidy-tasks' }).waitFor();
   assert.equal(await page.getByText('ghost', { exact: true }).count(), 0, 'feature/ branches are not scanned');
   await page.screenshot({ path: join(SHOTS, 'overview.png'), fullPage: true });
+});
+
+await step('MF-5-1: "Waiting for you" lists everything that waits for the CEO, and counts it', async () => {
+  const items = waitingList(page);
+  await items.filter({ hasText: /^Answer 1 question for Tidy Tasks/ }).filter({ hasText: /\b1 blocking\b/ }).waitFor(); // (a)
+  await items.filter({ hasText: 'how-to-share' }).filter({ hasText: /script/i }).waitFor(); // (b) the script is written, its approval pending
+  await items.filter({ hasText: /^Approve the backlog for Tidy Tasks/ }).waitFor(); // (c)
+  await items.filter({ hasText: /^Reply to the team: (\[factory\] )?Next step for tidy-tasks/ }).waitFor(); // (d) Claude asked a question on #3
+  assert.equal(await items.filter({ hasText: 'launch-teaser' }).count(), 1, 'launch-teaser waits only for its final cut, not its brief or script');
+  assert.equal(await items.filter({ hasText: /Budget Buddy|Recipe Planner: answer/ }).count(), 0, 'nothing to answer for products without questions');
+  const heading = await page.getByRole('heading', { name: /^Waiting for you: \d+$/ }).textContent();
+  const n = Number(/\d+$/.exec(heading)[0]);
+  assert.equal(n, await items.count(), 'the count equals the list');
+  assert.equal(n, 7, 'gate G1, final cut, P-001, questions, backlog, script and the reply to #3');
+  const href = await items.filter({ hasText: /^Answer 1 question for Tidy Tasks/ }).evaluate(n => (n.matches('a[href]') ? n : n.querySelector('a[href]'))?.getAttribute('href'));
+  assert.equal(href, '#product-tidy-tasks', 'the questions link to the product page');
 });
 
 await step('projects grouped by type, newest copy of each product', async () => {
   await page.getByRole('link', { name: 'Projects' }).click();
   await page.getByRole('heading', { name: 'mobile app' }).waitFor();
   await page.getByRole('heading', { name: 'web app' }).waitFor();
-  const card = page.locator('.card', { has: page.getByRole('heading', { name: 'PureSkin' }) });
+  const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Tidy Tasks' }) });
   await card.getByText('Stage: plan · 1/3 stories done').waitFor();
   await card.getByText(/Branch: claude\/kind-ritchie \(also on main, app\/recipe-planner\)/).waitFor();
   await page.getByRole('button', { name: 'web app (1)' }).click();
-  assert.equal(await page.getByRole('heading', { name: 'PureSkin' }).count(), 0);
+  assert.equal(await page.getByRole('heading', { name: 'Tidy Tasks' }).count(), 0);
   await page.getByRole('button', { name: /^All/ }).click();
   await page.screenshot({ path: join(SHOTS, 'projects.png'), fullPage: true });
 });
 
-await step('read the requirements and the documents', async () => {
-  const card = page.locator('.card', { has: page.getByRole('heading', { name: 'PureSkin' }) });
+await step('read the requirements and the documents (MF-7-2: an injected handler never runs)', async () => {
+  const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Tidy Tasks' }) });
   await card.getByRole('link', { name: 'Requirements and documents' }).click();
-  await page.getByRole('heading', { name: 'PureSkin', level: 1 }).waitFor();
-  await page.locator('.card .md').getByText('helps people with sensitive skin', { exact: false }).waitFor();
+  await page.getByRole('heading', { name: 'Tidy Tasks', level: 1 }).waitFor();
+  await page.locator('.card .md').getByText('helps small households share one to-do list', { exact: false }).waitFor();
   await page.getByText('Stories (3)').waitFor();
   await page.getByText('AC-001-1', { exact: true }).waitFor({ state: 'attached' });
-  await page.locator('details.story', { hasText: 'Log a product' }).locator('summary').click();
+  await page.locator('details.story', { hasText: 'Add a task' }).locator('summary').click();
   await page.getByText('then it is listed with today\'s date.', { exact: false }).waitFor();
   const market = page.locator('a.docrow', { hasText: 'docs/market.md' });
   await market.getByText('Not written yet').waitFor();
   await page.screenshot({ path: join(SHOTS, 'product.png'), fullPage: true });
   await page.getByRole('link', { name: 'Read the full PRD' }).click();
-  await page.getByRole('cell', { name: 'The user can log a product with its ingredients' }).waitFor();
-  await page.getByText('<script>window.__pwned = 1</script>', { exact: false }).waitFor();
-  assert.equal(await page.evaluate(() => window.__pwned), undefined);
-  assert.match(page.url(), /#doc\?b=claude%2Fkind-ritchie&p=apps%2Fpureskin%2Fdocs%2Fprd\.md$/);
+  await page.getByRole('cell', { name: 'The user can add a task with a due date' }).waitFor();
+  // MF-7-2: this <img> would run its onerror handler if the renderer let raw HTML through.
+  await page.getByText('<img src=x onerror="window.__pwned=1">', { exact: false }).waitFor();
+  await page.waitForTimeout(300); // give a broken image time to fire onerror
+  assert.equal(await page.evaluate(() => window.__pwned), undefined, 'the injected handler did not run');
+  assert.equal(await page.locator('.md img').count(), 0, 'no image element was created');
+  assert.match(page.url(), /#doc\?b=claude%2Fkind-ritchie&p=apps%2Ftidy-tasks%2Fdocs%2Fprd\.md$/);
   await page.screenshot({ path: join(SHOTS, 'doc.png'), fullPage: true });
   await page.locator('.md').getByRole('link', { name: 'the market' }).click();
-  await page.waitForURL(/p=apps%2Fpureskin%2Fdocs%2Fmarket\.md/);
-  await page.getByText('apps/pureskin/docs/market.md · branch claude/kind-ritchie', { exact: false }).waitFor();
-  await page.getByRole('link', { name: '← PureSkin' }).click();
+  await page.waitForURL(/p=apps%2Ftidy-tasks%2Fdocs%2Fmarket\.md/);
+  await page.getByText('apps/tidy-tasks/docs/market.md · branch claude/kind-ritchie', { exact: false }).waitFor();
+  await page.getByRole('link', { name: '← Tidy Tasks' }).click();
   await page.getByText('Requirements at a glance').waitFor();
   await page.getByRole('link', { name: '← Projects' }).click();
-  await page.getByRole('link', { name: 'Brief, script and storyboard' }).click();
+  await page.locator('.card', { has: page.getByRole('heading', { name: 'launch-teaser' }) }).getByRole('link', { name: 'Brief, script and storyboard' }).click();
   await page.locator('a.docrow', { hasText: 'brief.md' }).waitFor();
   await page.getByRole('link', { name: '← Projects' }).click();
   await page.getByRole('link', { name: /Proposals, growth and finance reports/ }).click();
@@ -238,22 +286,44 @@ await step('read the requirements and the documents', async () => {
 await step('portfolio, product cockpit and department board', async () => {
   await page.getByRole('link', { name: 'Overview' }).click();
   await page.getByRole('heading', { name: 'Your software' }).waitFor();
-  const pure = page.locator('a.prow', { hasText: 'PureSkin' }), recipe = page.locator('a.prow', { hasText: 'Recipe Planner' });
-  await pure.getByText('Needs you').waitFor();
+  const tidy = page.locator('a.prow', { hasText: 'Tidy Tasks' }), recipe = page.locator('a.prow', { hasText: 'Recipe Planner' });
+  await tidy.getByText('Needs you').waitFor();
   await recipe.getByText('Waiting for you: approve gate G1').waitFor();
+  await page.waitForFunction(() => ![...document.querySelectorAll('a.prow')].some(r => r.textContent.includes('Reading…')));
+  // MF-5-2: every product or video flagged "Needs you" is in "Waiting for you".
+  const flagged = await page.evaluate(() => [...document.querySelectorAll('a.prow')]
+    .filter(r => [...r.querySelectorAll('.pill')].some(p => p.textContent.trim() === 'Needs you')).map(r => r.querySelector('b').textContent.trim()));
+  assert.ok(flagged.includes('Tidy Tasks') && flagged.includes('Recipe Planner'), `flagged: ${flagged.join(', ')}`);
+  const waiting = await waitingList(page).allTextContents();
+  for (const name of flagged) assert.ok(waiting.some(t => t.includes(name)), `MF-5-2: "${name}" needs you, so it is in Waiting for you:\n${waiting.join('\n')}`);
   await page.screenshot({ path: join(SHOTS, 'portfolio.png'), fullPage: true });
-  await pure.click();
+  await tidy.click();
   await page.locator('.nowcard').getByText('answer 1 open question (1 blocking)', { exact: false }).first().waitFor();
-  const product = page.locator('.card.dept', { has: page.getByRole('heading', { name: 'Product', exact: true }) });
+  const product = deptCard(page, 'Product');
   await product.getByText('Done so far').waitFor();
   await product.locator('a.doc-chip', { hasText: 'prd.md' }).waitFor();
   assert.match(await product.locator('a.doc-chip', { hasText: 'prd.md' }).getAttribute('class'), /\bok\b/, 'the written PRD is marked written');
-  const marketing = page.locator('.card.dept', { has: page.getByRole('heading', { name: 'Marketing', exact: true }) });
+  assert.match(await product.locator('a.doc-chip', { hasText: 'backlog.md' }).getAttribute('class'), /\bok\b/, 'the backlog lists stories, so it is written');
+  const marketing = deptCard(page, 'Marketing');
   assert.doesNotMatch(await marketing.locator('a.doc-chip', { hasText: 'market.md' }).first().getAttribute('class'), /\bok\b/, 'the template market.md is not written');
-  await page.locator('ol.timeline li.st-active').first().waitFor();
+  // MF-2-1 / MF-2-3: folders holding only template files, and template documents, are not written.
+  const engineering = deptCard(page, 'Engineering');
+  assert.doesNotMatch(await engineering.locator('a.doc-chip', { hasText: 'adr/' }).getAttribute('class'), /\bok\b/, 'adr/ holds only 0000-template.md');
+  assert.doesNotMatch(await engineering.locator('a.doc-chip', { hasText: 'CHANGELOG.md' }).getAttribute('class'), /\bok\b/, 'CHANGELOG.md has no released version');
+  assert.doesNotMatch(await deptCard(page, 'Quality & Compliance').locator('a.doc-chip', { hasText: 'audits/' }).getAttribute('class'), /\bok\b/, 'audits/ holds only .gitkeep');
+  // MF-4-1: in Plan, Design's ux.md is still the template: Design shows it as missing, as a warning.
+  const design = deptCard(page, 'Design');
+  const missing = design.getByText(/Missing: ux\.md/);
+  await missing.waitFor();
+  assert.ok(await missing.evaluate(n => Boolean(n.closest('.bad, .warn'))), '"Missing: ux.md" is a warning (class bad or warn)');
+  assert.equal(await design.getByText('Done so far').count(), 0, 'Design is not "Done so far"');
+  // MF-8-4: the timeline shows which step is active: the stories are written, the CEO approves the backlog.
+  const timeline = page.locator('ol.timeline');
+  assert.match(await timeline.locator('li', { hasText: 'Write stories and backlog' }).getAttribute('class'), /\bst-done\b/);
+  assert.match(await timeline.locator('li', { hasText: 'Approve the backlog' }).getAttribute('class'), /\bst-active\b/);
   await page.screenshot({ path: join(SHOTS, 'cockpit.png'), fullPage: true });
   await product.locator('a.doc-chip', { hasText: 'prd.md' }).click();
-  await page.getByRole('cell', { name: 'The user can log a product with its ingredients' }).waitFor();
+  await page.getByRole('cell', { name: 'The user can add a task with a due date' }).waitFor();
 
   await page.goto(URL0 + '#board');
   const ceo = page.locator('.bcol', { has: page.getByRole('heading', { name: /You \(CEO\)/ }) });
@@ -264,10 +334,68 @@ await step('portfolio, product cockpit and department board', async () => {
   await page.locator('#board-filter').selectOption('recipe-planner');
   await ceo.locator('a.bcard', { hasText: 'Approve gate G1' }).waitFor();
   assert.equal(await page.locator('a.bcard', { hasText: 'open question' }).count(), 0);
-  await page.locator('#board-next').check();
+  // MF-8-4: "Include what comes next" shows the next tasks only while it is checked.
   await page.locator('#board-filter').selectOption('all');
-  await page.locator('a.bcard .tstate', { hasText: 'Next' }).first().waitFor();
+  await ceo.locator('a.bcard', { hasText: 'Answer 1 open question (1 blocking)' }).waitFor();
+  const nextCards = page.locator('a.bcard').filter({ has: page.locator('.tstate', { hasText: /^Next$/ }) });
+  const update = page.locator('a.bcard', { hasText: 'Budget Buddy' }).filter({ hasText: 'Update the PRD' });
+  assert.equal(await nextCards.count(), 0, 'next tasks are hidden');
+  assert.equal(await update.count(), 0, 'Budget Buddy\'s next step is hidden');
+  await page.locator('#board-next').check();
+  await update.waitFor();
+  assert.ok(await nextCards.count() > 0, 'next tasks are shown');
   await page.locator('#board-next').uncheck();
+  await update.waitFor({ state: 'detached' });
+  assert.equal(await nextCards.count(), 0, 'and hidden again');
+});
+
+await step('MF-5-3: answer an open question from the product page', async () => {
+  await page.goto(URL0 + '#product-tidy-tasks');
+  const now = section(page, 'Now');
+  await now.getByText('Should the alpha include reminders?', { exact: false }).first().waitFor();
+  const buttons = now.getByRole('button', { name: /^Answer(…|\.\.\.)$/ });
+  await buttons.first().waitFor();
+  assert.equal(await buttons.count(), 1, 'one "Answer…" button per open question');
+  await buttons.first().click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText('Should the alpha include reminders?', { exact: false }).first().waitFor();
+  await dialog.getByRole('textbox').fill('No reminders in the alpha.');
+  const before = issues.length;
+  await dialog.getByRole('button', { name: /^Send/ }).click();
+  await until(() => issues.length > before, 'the answer is sent as an issue');
+  const [, title, body] = calls.findLast(c => c[0] === 'issue');
+  assert.equal(title, '[factory] Answer Q-001 for tidy-tasks');
+  assert.match(body, /Q-001/);
+  assert.match(body, /Should the alpha include reminders\?/);
+  assert.match(body, /No reminders in the alpha\./);
+  assert.match(body, /Chief of Staff/);
+  assert.match(body, /decisions\.md/);
+  assert.match(body, /one line/i);
+  assert.match(body, /continue/i);
+  assert.match(body, /_Sent from Factory Control by the CEO on \d{4}-\d{2}-\d{2}\._$/, 'sent through sendCommand');
+  assert.deepEqual(issues[0].labels.map(l => l.name), ['factory-command']);
+});
+
+await step('MF-6-1: a refresh during a visit shows the new activity, not the old', async () => {
+  await page.goto(URL0 + '#product-tidy-tasks');
+  const uxChip = deptCard(page, 'Design').locator('a.doc-chip', { hasText: 'ux.md' });
+  await uxChip.waitFor();
+  assert.doesNotMatch(await uxChip.getAttribute('class'), /\bok\b/, 'before: ux.md is the template');
+  // The UX designer writes ux.md on the live branch while the CEO looks around.
+  branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', { 'apps/tidy-tasks/docs/ux.md':
+    summary(textAt('claude/kind-ritchie', 'apps/tidy-tasks/docs/ux.md'), 'Two screens: the shared list and a task. FLOW-1 adds a task.') }, 'ux');
+  slow.trees = 3000;
+  await page.locator('#refresh').click();
+  await page.waitForFunction(() => !/^Updated/.test(document.getElementById('sync').textContent));
+  await page.evaluate(() => { location.hash = '#board'; }); // rendered from the old data while the new data loads
+  await page.locator('.bcol a.bcard').first().waitFor();
+  await page.waitForFunction(() => /^Updated/.test(document.getElementById('sync').textContent), null, { timeout: 30000 });
+  slow.trees = 0;
+  await page.evaluate(() => { location.hash = '#product-tidy-tasks'; });
+  await uxChip.waitFor();
+  await page.waitForTimeout(300);
+  assert.match(await uxChip.getAttribute('class'), /\bok\b/, 'after the load: the new ux.md is shown as written');
+  assert.equal(await deptCard(page, 'Design').getByText(/Missing: ux\.md/).count(), 0, 'and Design no longer misses it');
 });
 
 await step('silence a department and an agent, add an agent, save as one commit', async () => {
@@ -282,7 +410,8 @@ await step('silence a department and an agent, add an agent, save as one commit'
   await page.getByText('Unsaved changes to the organisation').waitFor();
   await page.screenshot({ path: join(SHOTS, 'organisation-unsaved.png'), fullPage: true });
   await page.getByRole('button', { name: 'Save', exact: true }).click();
-  await page.getByText('Sent to the team as', { exact: false }).waitFor(); // follows "Organisation saved."
+  // Wait for the request itself (it follows "Organisation saved."): an earlier "Sent to the team" toast may still be showing.
+  await until(() => calls.some(c => c[0] === 'issue' && c[1] === "[factory] Change the setup: complete the new Data Analyst's instructions"), 'the organisation is saved');
   const org = JSON.parse(textAt('main', 'company/org.json'));
   const dept = id => org.departments.find(d => d.id === id);
   assert.equal(dept('marketing').active, false);
@@ -296,7 +425,31 @@ await step('silence a department and an agent, add an agent, save as one commit'
   await page.screenshot({ path: join(SHOTS, 'organisation.png'), fullPage: true });
 });
 
+await step('MF-4-2 / MF-4-3: silenced staff are blocked, not working', async () => {
+  // Marketing is now silenced. Budget Buddy is in Discover, where Marketing drafts the market view.
+  await page.waitForFunction(() => /^Updated/.test(document.getElementById('sync').textContent)); // the refresh after saving is done
+  await page.goto(URL0 + '#overview');
+  const row = page.locator('a.prow', { hasText: 'Budget Buddy' });
+  await row.waitFor();
+  await page.waitForFunction(() => ![...document.querySelectorAll('a.prow')].some(r => r.textContent.includes('Reading…')));
+  assert.doesNotMatch(await row.textContent(), /Marketing/, 'Marketing is not counted in Now');
+  await page.goto(URL0 + '#product-budget-buddy');
+  const marketing = deptCard(page, 'Marketing');
+  await marketing.waitFor();
+  await marketing.getByText(/Silenced: .*Market Analyst/).waitFor();
+  assert.match(await marketing.getAttribute('class'), /\bs-silenced\b/, 'MF-4-3: the silenced department shows "silenced"');
+  assert.equal(await marketing.getByText('Doing', { exact: true }).count(), 0, 'not "Working on it"');
+  assert.doesNotMatch(await section(page, 'Now').textContent(), /Marketing/, 'Now does not count Marketing');
+  await page.goto(URL0 + '#board');
+  const ceo = page.locator('.bcol', { has: page.getByRole('heading', { name: /You \(CEO\)/ }) });
+  await ceo.locator('a.bcard', { hasText: 'Budget Buddy' }).filter({ hasText: /Blocked: .*Market Analyst.* (is|are) silenced/ }).waitFor();
+  const marketingCol = page.locator('.bcol', { has: page.getByRole('heading', { name: /^Marketing/ }) });
+  assert.equal(await marketingCol.locator('a.bcard', { hasText: 'Budget Buddy' }).filter({ hasText: 'Doing' }).count(), 0, 'not shown as Doing for Marketing');
+  await page.screenshot({ path: join(SHOTS, 'board-silenced.png'), fullPage: true });
+});
+
 await step('a stale org.json is refused, changes stay', async () => {
+  await page.getByRole('link', { name: 'Organisation' }).click();
   branchFrom('main', 'main', { 'company/org.json': textAt('main', 'company/org.json').replace('"active": false', '"active": true') }, 'someone else');
   await page.getByRole('switch', { name: /^Finance Controller/ }).click();
   await page.getByRole('button', { name: 'Save', exact: true }).click();
@@ -322,7 +475,9 @@ await step('workflows: architecture, swimlanes and who works with whom', async (
 
 await step('edit a workflow: change agents, add a step; rules block a bad change', async () => {
   await page.getByText('How to read and change a workflow').click();
-  await page.getByText('Only you can approve it', { exact: false }).count();
+  // MF-8-4: the guide explains each kind of step in plain words (this assertion used to be a bare count()).
+  await page.locator('details.guide').getByText('The team waits for you.', { exact: false }).waitFor();
+  assert.ok(await page.locator('details.guide').getByText('You approve a gate.', { exact: false }).isVisible(), 'the guide explains gates');
   await page.locator('details.guide').getByText('Nothing goes further until you say yes.').waitFor();
   await page.getByRole('button', { name: 'Edit workflows' }).click();
   const row = name => page.locator('.srow', { has: page.locator('.sname', { hasText: name }) });
@@ -375,12 +530,38 @@ await step('create a workflow from a copy and run it', async () => {
   assert.equal(weekly.group, 'custom'); assert.equal(weekly.steps.length, 9);
   await page.getByRole('button', { name: 'Weekly video', exact: true }).click();
   await page.locator('.wpanel').getByRole('button', { name: 'Run…' }).click();
-  await page.locator('#run-notes').fill('Topic: three skin-care myths.');
+  await page.locator('#run-notes').fill('Topic: three chores nobody likes.');
   await page.getByRole('dialog').getByRole('button', { name: 'Send to the team' }).click();
   await page.getByRole('heading', { name: 'Run workflow weekly-video' }).waitFor();
   const [, title, body] = calls.findLast(c => c[0] === 'issue');
   assert.equal(title, '[factory] Run workflow weekly-video');
-  assert.match(body, /Run the `\/workflow` skill \(\.claude\/skills\/workflow\/SKILL\.md\) for workflow `weekly-video`\. Topic: three skin-care myths\./);
+  assert.match(body, /Run the `\/workflow` skill \(\.claude\/skills\/workflow\/SKILL\.md\) for workflow `weekly-video`\. Topic: three chores nobody likes\./);
+});
+
+await step('MF-8-1: a stale workflows.json is refused, and the other change is kept', async () => {
+  await page.waitForFunction(() => /^Updated/.test(document.getElementById('sync').textContent));
+  await page.getByRole('link', { name: 'Workflows' }).click();
+  await page.getByRole('heading', { name: 'How the company works' }).waitFor();
+  if (await page.getByRole('button', { name: 'Edit workflows' }).isVisible()) await page.getByRole('button', { name: 'Edit workflows' }).click();
+  await page.getByRole('button', { name: 'New workflow' }).click();
+  await page.locator('#nw-name').fill('Monthly recap');
+  await page.locator('#nw-copy').selectOption('video');
+  await page.getByRole('dialog').getByRole('button', { name: 'Create' }).click();
+  await page.getByText('Unsaved changes to the workflows').waitFor();
+  // Someone else changes the workflows on main meanwhile.
+  const theirs = JSON.parse(textAt('main', 'company/workflows.json'));
+  theirs.workflows.find(w => w.id === 'weekly-video').trigger = 'Every Tuesday';
+  branchFrom('main', 'main', { 'company/workflows.json': JSON.stringify(theirs, null, 2) + '\n' }, 'someone else');
+  const head = refs.get('main');
+  await page.locator('.unsaved').getByRole('button', { name: 'Save' }).click();
+  await page.getByText(/Someone changed the workflows/).waitFor();
+  await page.getByText('Unsaved changes to the workflows').waitFor();
+  assert.equal(refs.get('main'), head, 'nothing was committed');
+  const saved = JSON.parse(textAt('main', 'company/workflows.json'));
+  assert.equal(saved.workflows.find(w => w.id === 'weekly-video').trigger, 'Every Tuesday', 'their change is kept');
+  assert.ok(!saved.workflows.some(w => w.id === 'monthly-recap'), 'ours was not written over it');
+  await page.locator('.unsaved').getByRole('button', { name: 'Discard' }).click();
+  await page.locator('.unsaved').waitFor({ state: 'detached' });
 });
 
 await step('an agent still used in a workflow cannot be removed', async () => {
@@ -393,11 +574,25 @@ await step('an agent still used in a workflow cannot be removed', async () => {
   await page.getByRole('button', { name: 'Discard' }).click();
 });
 
-await step('decide a proposal', async () => {
+await step('MF-8-2: deciding a proposal after proposals.md changed on main loses nothing', async () => {
   await page.getByRole('link', { name: 'Overview' }).click();
+  await page.locator('.item', { hasText: 'P-001' }).getByRole('button', { name: 'Accept' }).waitFor();
+  // Someone else adds a proposal on main after the CEO loaded the page.
+  branchFrom('main', 'main', { 'company/proposals.md': textAt('main', 'company/proposals.md').trimEnd() +
+    '\n\n## P-002 · growth · Try a weekly digest\n- Status: pending\n- Proposed by: org-designer · 2026-12-14\n- Proposal: one email a week\n' }, 'someone else');
+  const before = await page.locator('#toast').textContent();
   await page.locator('.item', { hasText: 'P-001' }).getByRole('button', { name: 'Accept' }).click();
-  await page.getByText('P-001 accepted.').waitFor();
-  assert.match(textAt('main', 'company/proposals.md'), /## P-001[^]*- Status: accepted[^]*- Decision: CEO, \d{4}-\d{2}-\d{2}, accepted: Fine by me/);
+  await page.waitForFunction(prev => document.getElementById('toast').textContent !== prev, before);
+  const text = textAt('main', 'company/proposals.md');
+  assert.match(text, /## P-002 · growth · Try a weekly digest\n- Status: pending/, 'their proposal is kept');
+  if (/## P-001[^]*?- Status: accepted/.test(text)) {
+    await page.getByText('P-001 accepted.').waitFor();
+    assert.match(text, /## P-001[^]*- Status: accepted[^]*- Decision: CEO, \d{4}-\d{2}-\d{2}, accepted: Fine by me[^]*## P-002/, 'both edits are kept');
+  } else {
+    assert.match(await page.locator('#toast').getAttribute('class'), /\bbad\b/, 'or the conflict is shown');
+    assert.match(text, /## P-001[^]*?- Status: pending/);
+    await page.locator('#refresh').click();
+  }
 });
 
 await step('approve a gate sends a command', async () => {
@@ -409,7 +604,7 @@ await step('approve a gate sends a command', async () => {
 });
 
 await step('merge a pull request', async () => {
-  await page.locator('.item', { hasText: 'feat(pureskin)' }).getByRole('button', { name: 'Merge' }).click();
+  await page.locator('.item', { hasText: 'feat(tidy-tasks)' }).getByRole('button', { name: 'Merge' }).click();
   await page.getByText('Merged #5.').waitFor();
   assert.deepEqual(merged, [5]);
 });
@@ -449,11 +644,11 @@ await step('create a video', async () => {
   await page.locator('#v-slug').fill('habit-tips');
   await page.locator('#v-idea').fill('Three tips to keep a habit');
   await page.locator('#v-platform').selectOption('TikTok');
-  await page.locator('#v-product').selectOption('pureskin');
+  await page.locator('#v-product').selectOption('tidy-tasks');
   await page.getByRole('dialog').getByRole('button', { name: 'Create' }).click();
   await page.locator('.card', { has: page.getByRole('heading', { name: 'habit-tips' }) }).waitFor();
   const s = textAt('main', 'studio/habit-tips/status.md');
-  assert.match(s, /- \*\*Platform:\*\* TikTok/); assert.match(s, /- \*\*Product:\*\* pureskin/);
+  assert.match(s, /- \*\*Platform:\*\* TikTok/); assert.match(s, /- \*\*Product:\*\* tidy-tasks/);
 });
 
 await step('send a command and reply in its thread', async () => {
@@ -463,12 +658,17 @@ await step('send a command and reply in its thread', async () => {
   await page.getByRole('button', { name: 'Send to the team' }).click();
   await page.getByRole('heading', { name: 'Ask Growth for free tools that would help the studio.' }).waitFor();
   await page.goto(URL0 + '#thread-3');
-  await page.getByText(/Question 1: should the alpha include photos/).waitFor();
-  await page.locator('#reply').fill('(b), no photos in the alpha.');
+  await page.getByText(/Question 1: should the alpha include reminders/).waitFor();
+  await page.locator('#reply').fill('(b), no reminders in the alpha.');
   await page.screenshot({ path: join(SHOTS, 'thread.png'), fullPage: true });
   await page.getByRole('button', { name: 'Send reply' }).click();
-  await page.getByText('@claude (b), no photos in the alpha.').waitFor();
-  assert.deepEqual(calls.findLast(c => c[0] === 'comment'), ['comment', 3, '@claude (b), no photos in the alpha.']);
+  await page.getByText('@claude (b), no reminders in the alpha.').waitFor();
+  assert.deepEqual(calls.findLast(c => c[0] === 'comment'), ['comment', 3, '@claude (b), no reminders in the alpha.']);
+  // MF-5-1 (d): the CEO has replied, so #3 no longer waits for a reply.
+  await page.goto(URL0 + '#overview'); await page.reload();
+  await page.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+  await waitingList(page).first().waitFor();
+  assert.equal(await waitingList(page).filter({ hasText: /Reply to the team: .*Next step for tidy-tasks/ }).count(), 0, 'replied: nothing to reply to');
 });
 
 await step('ask Claude to change a workflow and the organisation', async () => {
@@ -505,6 +705,31 @@ await step('ask Claude to change a workflow and the organisation', async () => {
   await page.getByRole('button', { name: 'Send to the team' }).click();
   await page.getByRole('heading', { name: 'Change the setup: Add a Legal team that checks contracts before each release' }).waitFor();
   assert.match(calls.findLast(c => c[0] === 'issue')[2], /\/change-setup[\s\S]*> Add a Legal team/);
+});
+
+await step('MF-6-2: when a product cannot be read, every section and the board say so', async () => {
+  // A new market.md on Tidy Tasks' live branch that GitHub fails to send (only the product activity reads it).
+  branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', { 'apps/tidy-tasks/docs/market.md':
+    summary(textAt('claude/kind-ritchie', 'apps/tidy-tasks/docs/market.md'), 'Flatmates and couples who share chores.') }, 'market');
+  failBlobs.add(filesAt('claude/kind-ritchie').get('apps/tidy-tasks/docs/market.md'));
+  const p2 = await newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await p2.goto(URL0);
+    await p2.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+    await p2.goto(URL0 + '#product-tidy-tasks'); await p2.reload();
+    await p2.getByRole('heading', { name: 'Tidy Tasks', level: 1 }).waitFor();
+    for (const name of ['Now', 'Departments on it', 'This stage, step by step']) {
+      await section(p2, name).getByText(/Could not read/).first().waitFor({ timeout: 10000 });
+      assert.equal(await section(p2, name).getByText(/^(Reading…|Working out who is on it…)$/).count(), 0, `${name}: not stuck on reading`);
+    }
+    await p2.screenshot({ path: join(SHOTS, 'product-unreadable.png'), fullPage: true });
+    await p2.goto(URL0 + '#board');
+    await p2.locator('.board').getByText(/Could not read/).first().waitFor({ timeout: 10000 });
+    assert.equal(await p2.getByText('Reading every product…').count(), 0, 'the board is not stuck on reading');
+  } finally {
+    await p2.context().close();
+    failBlobs.clear();
+  }
 });
 
 await step('phone layout', async () => {

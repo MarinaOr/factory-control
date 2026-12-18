@@ -1,14 +1,13 @@
 // Unit tests for js/model.js. Run: node --test tests/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
 import {
   field, known, parseStatus, storyStatus, pickNewest, companyStage, currentMode, isMemberActive, phaseOf, waitingGate,
   parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, COMMANDS, SLUG_RE, setupRequest, setupTitle,
   validateWorkflows, connectionProblem, lanesFor, interactions, stepGroups, uniqueId, moveItem, callersOf, requiredRule
 } from '../js/model.js';
-
-const FACTORY = process.env.FACTORY_DIR || '../factory';
+import { FACTORY, needsFactory, readFactory } from './factory-files.mjs';
+import { existsSync } from 'node:fs';
 const status = (stage, extra = '') => `# Status — demo\n\n- **Stage:** ${stage}\n- **Branch:** app/demo\n${extra}`;
 
 test('field reads bold list fields, drops comments and italic placeholders', () => {
@@ -20,8 +19,8 @@ test('field reads bold list fields, drops comments and italic placeholders', () 
   assert.equal(field(t, 'Missing'), '');
 });
 
-test('parseStatus reads the Factory app template', { skip: !existsSync(`${FACTORY}/templates/app/docs/status.md`) }, () => {
-  const t = renderTemplate(readFileSync(`${FACTORY}/templates/app/docs/status.md`, 'utf8'), { APP_SLUG: 'demo', APP_IDEA: 'An idea', DATE: '2026-12-01' });
+test('parseStatus reads the Factory app template', needsFactory('templates/app/docs/status.md'), () => {
+  const t = renderTemplate(readFactory('templates/app/docs/status.md'), { APP_SLUG: 'demo', APP_IDEA: 'An idea', DATE: '2026-12-01' });
   const s = parseStatus(t);
   assert.equal(s.stage, 'discover');
   assert.equal(s.idea, 'An idea');
@@ -107,8 +106,8 @@ test('decideProposal rewrites only that proposal', () => {
   assert.throws(() => decideProposal(PROPOSALS, 'P-009', 'accepted', '', 'x'));
 });
 
-test('the real proposals file parses', { skip: !existsSync(`${FACTORY}/company/proposals.md`) }, () => {
-  const ps = parseProposals(readFileSync(`${FACTORY}/company/proposals.md`, 'utf8'));
+test('the real proposals file parses', needsFactory('company/proposals.md'), () => {
+  const ps = parseProposals(readFactory('company/proposals.md'));
   assert.ok(ps.every(p => /^P-\d+$/.test(p.id)));
 });
 
@@ -137,15 +136,15 @@ test('waitingItems lists gates, videos and pending proposals', () => {
   assert.equal(items[0].text, 'Demo: approve gate G1');
 });
 
-test('every command names an existing Factory skill', { skip: !existsSync(`${FACTORY}/.claude/skills`) }, () => {
+test('every command names an existing Factory skill', needsFactory('.claude/skills'), () => {
   for (const c of COMMANDS) {
     const text = c.text({ product: 'demo', video: 'teaser', gate: 'G1' });
     for (const [, path] of text.matchAll(/\((\.claude\/skills\/[^)]+)\)/g)) assert.ok(existsSync(`${FACTORY}/${path}`), `${c.id}: ${path}`);
   }
 });
 
-test('the org chart has unique ids that match agent files', { skip: !existsSync(`${FACTORY}/company/org.json`) }, () => {
-  const org = JSON.parse(readFileSync(`${FACTORY}/company/org.json`, 'utf8'));
+test('the org chart has unique ids that match agent files', needsFactory('company/org.json'), () => {
+  const org = JSON.parse(readFactory('company/org.json'));
   const ids = org.departments.flatMap(d => d.members.map(m => m.id));
   assert.equal(new Set(ids).size, ids.length);
   for (const d of org.departments) for (const m of d.members.filter(x => x.kind === 'agent')) {
@@ -155,23 +154,23 @@ test('the org chart has unique ids that match agent files', { skip: !existsSync(
 });
 
 // ---- Workflows: the same cases as Factory's tests/test_workflows.py, on the real files ----
-const HAS_WF = existsSync(`${FACTORY}/company/workflows.json`);
+const NEEDS_WF = needsFactory('company/workflows.json', 'company/workflow-rules.json', 'company/org.json');
 const real = () => ({
-  data: JSON.parse(readFileSync(`${FACTORY}/company/workflows.json`, 'utf8')),
-  rules: JSON.parse(readFileSync(`${FACTORY}/company/workflow-rules.json`, 'utf8')),
-  org: JSON.parse(readFileSync(`${FACTORY}/company/org.json`, 'utf8'))
+  data: JSON.parse(readFactory('company/workflows.json')),
+  rules: JSON.parse(readFactory('company/workflow-rules.json')),
+  org: JSON.parse(readFactory('company/org.json'))
 });
 const wfOf = (d, id) => d.workflows.find(w => w.id === id);
 const stepOf = (d, wid, sid) => wfOf(d, wid).steps.find(s => s.id === sid);
 const errorsAfter = change => { const { data, rules, org } = real(); change(data); return validateWorkflows(data, rules, org); };
 const has = (errs, text) => assert.ok(errs.some(e => e.includes(text)), `expected "${text}" in:\n${errs.join('\n')}`);
 
-test('the company workflows are valid', { skip: !HAS_WF }, () => {
+test('the company workflows are valid', NEEDS_WF, () => {
   const { data, rules, org } = real();
   assert.deepEqual(validateWorkflows(data, rules, org), []);
 });
 
-test('rules block removing gates, reordering tests and code, and more rounds', { skip: !HAS_WF }, () => {
+test('rules block removing gates, reordering tests and code, and more rounds', NEEDS_WF, () => {
   has(errorsAfter(d => wfOf(d, 'discover').steps.pop()), 'discover › g1 is required');
   has(errorsAfter(d => Object.assign(stepOf(d, 'design', 'g2'), { kind: 'agents', agents: ['architect'] })), "design › g2 must stay a 'gate' step");
   has(errorsAfter(d => { const s = wfOf(d, 'build-story').steps; [s[0], s[1]] = [s[1], s[0]]; }), 'keep red → green');
@@ -186,7 +185,7 @@ test('rules block removing gates, reordering tests and code, and more rounds', {
   has(errorsAfter(d => { stepOf(d, 'discover', 'questions').agents = ['product-owner']; }), "only steps of kind 'agents' name agents");
 });
 
-test('the CEO can change ordinary steps and add workflows', { skip: !HAS_WF }, () => {
+test('the CEO can change ordinary steps and add workflows', NEEDS_WF, () => {
   assert.deepEqual(errorsAfter(d => {
     const draft = stepOf(d, 'discover', 'draft'); draft.agents = draft.agents.filter(a => a !== 'pricing-strategist');
     wfOf(d, 'discover').steps.splice(1, 0, { id: 'ux-sketch', name: 'Quick UX sketch', kind: 'agents', agents: ['ux-designer'] });
@@ -196,13 +195,13 @@ test('the CEO can change ordinary steps and add workflows', { skip: !HAS_WF }, (
   }), []);
 });
 
-test('lanes: CEO, Chief of Staff, then departments in org order', { skip: !HAS_WF }, () => {
+test('lanes: CEO, Chief of Staff, then departments in org order', NEEDS_WF, () => {
   const { data, org } = real();
   assert.deepEqual(lanesFor(wfOf(data, 'discover'), org).map(l => l.id), ['ceo', 'chief', 'product', 'marketing']);
   assert.deepEqual(lanesFor(wfOf(data, 'build-story'), org).map(l => l.id), ['ceo', 'chief', 'engineering', 'quality']);
 });
 
-test('interactions: who hands work to whom', { skip: !HAS_WF }, () => {
+test('interactions: who hands work to whom', NEEDS_WF, () => {
   const { data, org } = real();
   const dev = interactions(data, org, 'developer');
   assert.ok(dev.from.some(e => e.who === 'test-engineer' && e.files.includes('tests/')));
@@ -228,8 +227,8 @@ test('workflow helpers', () => {
 
 test('the run-a-workflow command names the skill and the subject', () => {
   const c = COMMANDS.find(x => x.id === 'workflow');
-  assert.equal(c.text({ workflow: 'weekly-video', subject: 'pureskin', notes: '' }),
-    'Run the `/workflow` skill (.claude/skills/workflow/SKILL.md) for workflow `weekly-video` on `pureskin`.');
+  assert.equal(c.text({ workflow: 'weekly-video', subject: 'tidy-tasks', notes: '' }),
+    'Run the `/workflow` skill (.claude/skills/workflow/SKILL.md) for workflow `weekly-video` on `tidy-tasks`.');
 });
 
 test('connection fields are explained before calling GitHub', () => {
@@ -254,7 +253,7 @@ test('Ask Claude wraps a plain-words request for the /change-setup skill', () =>
   assert.ok(COMMANDS.find(c => c.id === 'setup').wrap);
 });
 
-test('the /change-setup skill exists in Factory', { skip: !existsSync(`${FACTORY}/.claude/skills`) }, () => {
+test('the /change-setup skill exists in Factory', needsFactory('.claude/skills'), () => {
   const [, path] = /\((\.claude\/skills\/[^)]+)\)/.exec(setupRequest('x'));
   assert.ok(existsSync(`${FACTORY}/${path}`), path);
 });
