@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const TESTS = new URL('.', import.meta.url).pathname;
-const REAL_DATA = ['model.test.js', 'markdown.test.js', 'written.test.js', 'ceo-steps.test.js', 'departments.test.js', 'waiting.test.js'];
+const REAL_DATA = ['model.test.js', 'markdown.test.js', 'written.test.js', 'ceo-steps.test.js', 'departments.test.js', 'waiting.test.js', 'review2.test.js'];
 // Files whose tests all pass today, so their exit code shows the FACTORY_DIR handling alone.
 const STABLE = ['model.test.js', 'markdown.test.js'];
 

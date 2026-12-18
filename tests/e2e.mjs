@@ -96,6 +96,19 @@ const calls = [];
 // Test controls: blobs that answer 500, and a delay on reading branch trees (to load slowly on purpose).
 const failBlobs = new Set(), slow = { trees: 0 };
 
+// A list as GitHub pages it (MF-9-6): per_page (default 30, at most 100) and page (from 1), oldest first, with a Link header
+// naming the next, last, first and prev pages.
+function paginate(list, query, path) {
+  const per = Math.min(100, Math.max(1, Number(query.get('per_page')) || 30)), page = Math.max(1, Number(query.get('page')) || 1);
+  const last = Math.max(1, Math.ceil(list.length / per));
+  const link = n => `<https://api.github.com${path}?per_page=${per}&page=${n}>`;
+  const rels = [];
+  if (page < last) rels.push(`${link(page + 1)}; rel="next"`, `${link(last)}; rel="last"`);
+  if (page > 1) rels.push(`${link(1)}; rel="first"`, `${link(Math.min(page - 1, last))}; rel="prev"`);
+  return [200, list.slice((page - 1) * per, page * per), rels.length ? { link: rels.join(', ') } : {}];
+}
+
+// Answers [status, json] or [status, json, headers].
 function api(method, path, query, body) {
   const R = '/repos/o/Factory';
   if (path === '/user') return [200, { login: 'ceo' }];
@@ -137,9 +150,14 @@ function api(method, path, query, body) {
     return [200, i];
   }
   if ((m = /^\/issues\/(\d+)\/comments$/.exec(p))) {
-    const list = comments.get(+m[1]) || [];
-    if (method === 'POST') { list.push({ user: { login: 'ceo' }, body: body.body, updated_at: new Date().toISOString() }); comments.set(+m[1], list); calls.push(['comment', +m[1], body.body]); }
-    return [method === 'POST' ? 201 : 200, list];
+    const n = +m[1], list = comments.get(n) || [];
+    if (method === 'POST') {
+      const c = { user: { login: 'ceo' }, body: body.body, updated_at: new Date().toISOString() };
+      list.push(c); comments.set(n, list); calls.push(['comment', n, body.body]);
+      const i = issues.find(x => x.number === n); if (i) { i.comments = list.length; i.updated_at = c.updated_at; } // as GitHub counts them
+      return [201, c];
+    }
+    return paginate(list, query, `${R}/issues/${n}/comments`);
   }
   if ((m = /^\/labels\/(.+)$/.exec(p))) return labels.has(m[1]) ? [200, { name: m[1] }] : [404, { message: 'Not Found' }];
   if (p === '/labels') { labels.add(body.name); return [201, body]; }
@@ -170,8 +188,9 @@ async function newPage(opts) {
     const req = route.request(), u = new URL(req.url());
     assert.equal(req.headers().authorization, 'Bearer github_pat_TEST');
     if (slow.trees && /\/git\/trees\//.test(u.pathname)) await new Promise(r => setTimeout(r, slow.trees));
-    const [status, json] = api(req.method(), u.pathname, u.searchParams, req.postData() ? JSON.parse(req.postData()) : null);
-    await route.fulfill({ status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(json) });
+    const [status, json, headers = {}] = api(req.method(), u.pathname, u.searchParams, req.postData() ? JSON.parse(req.postData()) : null);
+    await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(json),
+      headers: { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'ETag, Link, X-GitHub-Request-Id', ...headers } });
   });
   const page = await ctx.newPage();
   page.on('pageerror', e => errors.push(String(e)));
@@ -374,6 +393,62 @@ await step('MF-5-3: answer an open question from the product page', async () => 
   assert.match(body, /continue/i);
   assert.match(body, /_Sent from Factory Control by the CEO on \d{4}-\d{2}-\d{2}\._$/, 'sent through sendCommand');
   assert.deepEqual(issues[0].labels.map(l => l.name), ['factory-command']);
+});
+
+await step('MF-9-5: the answer sent quotes the team\'s question and keeps the CEO\'s answer unquoted', async () => {
+  const [, , body] = calls.findLast(c => c[0] === 'issue' && c[1] === '[factory] Answer Q-001 for tidy-tasks');
+  const lines = body.split('\n');
+  const title = lines.find(l => l.includes('Should the alpha include reminders?'));
+  assert.match(title, /^> /, `the team's question is quoted:\n${body}`);
+  assert.ok(lines.includes('No reminders in the alpha.'), `the CEO's answer is not quoted:\n${body}`);
+});
+
+await step('MF-9-3: an answered question says "Answer sent" with a link, and is no longer waiting', async () => {
+  const sent = issues.find(i => i.title === '[factory] Answer Q-001 for tidy-tasks');
+  await page.goto(URL0 + '#product-tidy-tasks'); await page.reload();
+  const now = section(page, 'Now');
+  await now.getByText('Should the alpha include reminders?', { exact: false }).first().waitFor();
+  const link = now.locator('a', { hasText: `#${sent.number}` });
+  await now.getByText(`Answer sent (#${sent.number})`, { exact: false }).first().waitFor({ timeout: 10000 });
+  assert.equal(await link.count(), 1, `"Answer sent (#${sent.number})" links to the issue`);
+  assert.ok([`#thread-${sent.number}`, sent.html_url].includes(await link.getAttribute('href')), `the link opens #${sent.number}: ${await link.getAttribute('href')}`);
+  assert.equal(await now.getByRole('button', { name: /^Answer(…|\.\.\.)$/ }).count(), 0, 'no "Answer…" button for a question already answered');
+  await page.goto(URL0 + '#overview');
+  const items = waitingList(page);
+  await items.filter({ hasText: /^Reply to the team: (\[factory\] )?Next step for tidy-tasks/ }).waitFor(); // the list is loaded
+  assert.equal(await items.filter({ hasText: /^Answer \d+ questions? for Tidy Tasks/ }).count(), 0, `the only open question has its answer sent:\n${(await items.allTextContents()).join('\n')}`);
+  const heading = await page.getByRole('heading', { name: /^Waiting for you: \d+$/ }).textContent();
+  assert.equal(Number(/\d+$/.exec(heading)[0]), await items.count(), 'the count equals the list');
+});
+
+await step('MF-9-2 / MF-9-6: "Reply to the team" only once a run has ended, judged on the latest of many comments', async () => {
+  const bot = body => ({ user: { login: 'claude[bot]' }, body, updated_at: '2026-12-16T10:00:00Z' });
+  const ceo = body => ({ user: { login: 'ceo' }, body, updated_at: '2026-12-16T10:00:00Z' });
+  const finished = text => `**Claude finished @ceo's task in 1m 32s** —— [View job](https://github.com/o/Factory/actions/runs/1)\n\n---\n${text}`;
+  const add = (number, title, list) => {
+    issues.push({ number, title, body: 'Run the /company skill.', state: 'open', labels: [{ name: 'factory-command' }], user: { login: 'ceo' },
+      comments: list.length, created_at: '2026-12-16T09:00:00Z', updated_at: '2026-12-16T10:00:00Z', html_url: `https://github.com/o/Factory/issues/${number}` });
+    comments.set(number, list);
+  };
+  // #90: the Chief of Staff's run has just started: the action's tracking comment says it is working.
+  add(90, '[factory] Company status report', [bot('**Claude Code is working…** <img src="https://github.com/user-attachments/assets/spinner.gif" width="14px" height="14px" />\n\nI\'ll analyze this and get back to you.\n\n[View job run](https://github.com/o/Factory/actions/runs/2)')]);
+  // #91: 120 comments; the 100th is the team's, the latest is the CEO's.
+  add(91, '[factory] Next step for budget-buddy', [...Array.from({ length: 119 }, (_, k) => bot(finished(`Round ${k + 1}: done. Question: go on? (a) yes (b) no`))), ceo('@claude (a) yes, go on.')]);
+  // #92: 105 comments; the 100th is the CEO's, the latest is a finished run with a question.
+  add(92, '[factory] Weekly finance review', [...Array.from({ length: 104 }, (_, k) => ceo(`@claude note ${k + 1}`)), bot(finished('Question 1: keep CI on the free tier? (a) yes (b) no. Recommendation: (a).'))]);
+  try {
+    await page.goto(URL0 + '#overview'); await page.reload();
+    const items = waitingList(page);
+    await items.filter({ hasText: /^Reply to the team: (\[factory\] )?Next step for tidy-tasks/ }).waitFor(); // the list is loaded
+    const all = (await items.allTextContents()).join('\n');
+    assert.equal(await items.filter({ hasText: 'Company status report' }).count(), 0, `MF-9-2: a run in progress waits for no one:\n${all}`);
+    assert.equal(await items.filter({ hasText: 'Next step for budget-buddy' }).count(), 0, `MF-9-6: the latest of 120 comments is the CEO's:\n${all}`);
+    assert.equal(await items.filter({ hasText: /^Reply to the team: (\[factory\] )?Weekly finance review/ }).count(), 1, `MF-9-6: the latest of 105 comments is the team's finished question:\n${all}`);
+    const heading = await page.getByRole('heading', { name: /^Waiting for you: \d+$/ }).textContent();
+    assert.equal(Number(/\d+$/.exec(heading)[0]), await items.count(), 'the count equals the list');
+  } finally {
+    for (const n of [90, 91, 92]) { issues.splice(issues.findIndex(i => i.number === n), 1); comments.delete(n); }
+  }
 });
 
 await step('MF-6-1: a refresh during a visit shows the new activity, not the old', async () => {
