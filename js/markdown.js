@@ -123,7 +123,7 @@ export function renderMarkdown(md, options = {}) {
 
 // ---- Reading the team's documents ----
 
-// The first "# " heading, without the product or video id the templates add ("PRD — pureskin" → "PRD"); else the file name.
+// The first "# " heading, without the product or video id the templates add ("PRD — demo" → "PRD"); else the file name.
 export function docTitle(md, path) {
   const m = /^#\s+(.+)$/m.exec(md || '');
   const name = path.split('/').pop().replace(/\.md$/, '');
@@ -149,7 +149,7 @@ export function parseStory(md, path = '') {
   const acs = [...(md || '').matchAll(/^\s*-\s+\*\*(AC-[\w-]+):\*\*\s*(.+)$/gm)].map(([, id, text]) => ({ id, text: text.trim() }));
   const fileId = (/(STORY-\d+)/.exec(path) || [])[1] || '';
   const id = head ? head[1] : fileId, fallback = docTitle(md, path);
-  return { id, title: head ? head[2].trim() : fallback === id ? '' : fallback, status: field('Status').toLowerCase() || 'draft',
+  return { id, title: head ? head[2].trim() : fallback === id ? '' : fallback, status: (/^[a-z-]+/.exec(field('Status').toLowerCase()) || ['draft'])[0],
     size: field('Size'), covers: field('Covers'), acs };
 }
 
@@ -189,4 +189,22 @@ export function resolvePath(docPath, href) {
     if (seg === '..') parts.pop(); else if (seg && seg !== '.') parts.push(seg);
   }
   return { path: parts.join('/'), hash };
+}
+
+// Where a document opens: #doc?b=<branch>&p=<path>[&h=<heading>] in the app.
+export const docHref = (branch, path, hash = '') => `#doc?${new URLSearchParams({ b: branch, p: path, ...(hash ? { h: hash } : {}) })}`;
+
+// The link policy for a document at docPath on a branch of cfg's repository ({ owner, repo }), for renderMarkdown's
+// options.link. Web and mail links stay as they are; #anchors scroll within the page; other Markdown documents open in
+// the app on the same branch; any other relative file opens on GitHub. Anything else (javascript:, data:, "https:"
+// without "//") is not a link.
+export function linkFor(cfg, branch, docPath) {
+  return href => {
+    if (/^https?:\/\//i.test(href) || /^mailto:/i.test(href)) return { href, external: true };
+    if (href.startsWith('#')) return { anchor: href.slice(1) };
+    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return null;
+    const { path, hash } = resolvePath(docPath, href);
+    if (path.endsWith('.md')) return { href: docHref(branch, path, hash) };
+    return { href: `https://github.com/${cfg.owner}/${cfg.repo}/blob/${encodeURIComponent(branch)}/${path}`, external: true };
+  };
 }

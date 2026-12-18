@@ -56,7 +56,8 @@ export class GitHub {
 
   async blob(sha) {
     if (!this.blobCache.has(sha)) {
-      this.blobCache.set(sha, this.get(`/git/blobs/${sha}`).then(b => fromBase64(b.content)));
+      // A failed read is not kept, so Refresh tries again.
+      this.blobCache.set(sha, this.get(`/git/blobs/${sha}`).then(b => fromBase64(b.content), e => { this.blobCache.delete(sha); throw e; }));
     }
     return this.blobCache.get(sha);
   }
@@ -87,6 +88,8 @@ export class GitHub {
   issues(label, state = 'all') { return this.get(`/issues?labels=${encodeURIComponent(label)}&state=${state}&per_page=50&sort=updated`); }
   issue(n) { return this.get(`/issues/${n}`); }
   comments(n) { return this.get(`/issues/${n}/comments?per_page=100`); }
+  // The latest comment of an issue with count comments (GitHub lists them oldest first).
+  async lastComment(n, count) { return (await this.get(`/issues/${n}/comments?per_page=1&page=${count}`))[0] || null; }
   createIssue(title, body, labels) { return this.post('/issues', { title, body, labels }); }
   comment(n, body) { return this.post(`/issues/${n}/comments`, { body }); }
   closeIssue(n) { return this.patch(`/issues/${n}`, { state: 'closed' }); }

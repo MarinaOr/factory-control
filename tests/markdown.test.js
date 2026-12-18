@@ -1,10 +1,8 @@
 // Tests for the document reader: run with `npm test` (node --test).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, resolvePath, anchorOf } from '../js/markdown.js';
-
-const FACTORY = process.env.FACTORY_DIR || '../factory';
+import { needsFactory, readFactory } from './factory-files.mjs';
 
 test('renders headings with anchors, emphasis, code and quotes', () => {
   const html = renderMarkdown('# Title\n\n## 5. Functional requirements\nSome **bold**, _italic_, ~~old~~ and `a<b`.\n\n> a quote');
@@ -47,13 +45,13 @@ test('tables, alignment and fenced code', () => {
 
 test('summaries: the real text, or nothing while it is the template placeholder', () => {
   assert.equal(summaryOf('# PRD\n\n## Summary\n_At most 150 words._\n\n## 1. Problem\nx'), '');
-  assert.equal(summaryOf('# PRD\n\n## Summary\nA diary for **sensitive skin**.\n\n## 1. Problem\nx'), 'A diary for **sensitive skin**.');
+  assert.equal(summaryOf('# PRD\n\n## Summary\nA shared list for **small households**.\n\n## 1. Problem\nx'), 'A shared list for **small households**.');
   assert.equal(summaryOf('## Summary\nLast section.'), 'Last section.');
   assert.equal(summaryOf('# No summary'), '');
 });
 
-test('the Factory PRD template reads as not written yet', { skip: !existsSync(`${FACTORY}/templates/app/docs/prd.md`) }, () => {
-  assert.equal(summaryOf(readFileSync(`${FACTORY}/templates/app/docs/prd.md`, 'utf8')), '');
+test('the Factory PRD template reads as not written yet', needsFactory('templates/app/docs/prd.md'), () => {
+  assert.equal(summaryOf(readFactory('templates/app/docs/prd.md')), '');
 });
 
 test('stories: id, title, status and acceptance criteria', () => {
@@ -64,7 +62,7 @@ test('stories: id, title, status and acceptance criteria', () => {
 });
 
 test('titles drop the product id the templates add', () => {
-  assert.equal(docTitle('# PRD — pureskin\n', 'apps/pureskin/docs/prd.md'), 'PRD');
+  assert.equal(docTitle('# PRD — tidy-tasks\n', 'apps/tidy-tasks/docs/prd.md'), 'PRD');
   assert.equal(docTitle('# Brief — teaser\n', 'studio/teaser/brief.md'), 'Brief');
   assert.equal(docTitle('# Budget\n', 'company/finance/budget.md'), 'Budget');
   assert.equal(docTitle('no heading', 'company/growth/org-review.md'), 'org review');

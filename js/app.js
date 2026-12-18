@@ -3,9 +3,11 @@ import {
   PRODUCT_PHASES, VIDEO_STAGES, PRODUCT_TYPES, AGENT_TOOLS, COMMANDS, SLUG_RE, RING_BY_STAGE,
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known, connectionProblem, setupRequest, setupTitle,
-  KIND_LABELS, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf
+  KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
+  answerTitle, answerSent, answerRequest, andList
 } from './model.js';
-import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, resolvePath } from './markdown.js';
+import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
+import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
 
 // ---------- small helpers ----------
 const $ = id => document.getElementById(id);
@@ -65,7 +67,7 @@ async function pool(items, n, fn) {
 // ---------- state ----------
 const state = {
   cfg: loadCfg(), gh: null, data: null, loading: null,
-  org: null, orgDirty: false, newFiles: {}, orgAsks: [], typeFilter: 'all',
+  org: null, orgDirty: false, newFiles: {}, orgAsks: [], activity: new Map(), boardFilter: 'all', boardNext: false, typeFilter: 'all',
   wf: null, wfDirty: false, wfSel: 'product', wfEdit: false, wfAgent: 'developer', wfErrors: []
 };
 
@@ -113,24 +115,36 @@ async function load() {
       }
     }
   });
+  // The text of a document in a product or video copy ('' when it has none).
+  const textOf = async (copy, base, rel) => {
+    const file = copy.files.find(([p]) => p === base + rel);
+    return file ? gh.blob(file[1]) : '';
+  };
   sync.textContent = 'Reading products…';
   const productList = await pool([...products.values()], 4, async copies => {
     const parsed = await Promise.all(copies.map(async c => ({ ...parseStatus(await gh.blob(c.sha)), ...c })));
-    const best = pickNewest(parsed);
+    const best = pickNewest(parsed), base = `apps/${best.slug}/`;
     let factory = {};
     if (best.factory) { try { factory = JSON.parse(await gh.blob(best.factory)); } catch { /* keep defaults */ } }
     const statuses = await pool(best.stories, 6, async s => storyStatus(await gh.blob(s)));
+    const [questions, backlog, alphaLog] = await Promise.all(['docs/open-questions.md', 'docs/backlog.md', 'docs/alpha-log.md'].map(rel => textOf(best, base, rel)));
     return {
       ...best, name: factory.name || best.slug, type: known(factory.type) || '', domain: known(factory.domain) || '',
       regulated: factory.regulated, personalData: factory.personal_data,
-      branches: copies.map(c => c.branch), storiesTotal: statuses.length, storiesDone: statuses.filter(s => s === 'done').length
+      branches: copies.map(c => c.branch), storiesTotal: statuses.length, storiesDone: statuses.filter(s => s === 'done').length,
+      questions: openQuestions(questions), backlogWritten: isWritten('docs/backlog.md', backlog), alphaLogWritten: isWritten('docs/alpha-log.md', alphaLog)
     };
   });
   const videoList = await pool([...videos.values()], 4, async copies => {
     const parsed = await Promise.all(copies.map(async c => ({ ...parseStatus(await gh.blob(c.sha)), ...c })));
-    const best = parsed.sort((a, b) => videoPhase(b.stage) - videoPhase(a.stage))[0];
-    return { ...best, title: best.title || best.slug, branches: copies.map(c => c.branch) };
+    const best = parsed.sort((a, b) => videoPhase(b.stage) - videoPhase(a.stage))[0], base = `studio/${best.slug}/`;
+    const written = {};
+    for (const rel of ['brief.md', 'script.md']) written[rel] = isWritten(rel, await textOf(best, base, rel));
+    return { ...best, title: best.title || best.slug, branches: copies.map(c => c.branch), written };
   });
+  // The last comment of each open command, to tell whether the team is waiting for the CEO's reply.
+  const openCommands = commands.filter(i => !i.pull_request && i.state === 'open');
+  await pool(openCommands, 4, async i => { i.lastComment = i.comments ? await gh.lastComment(i.number, i.comments).catch(() => null) : null; });
   const proposals = parseProposals(proposalsFile.text);
   const data = {
     org: JSON.parse(orgFile.text), orgSha: orgFile.sha, proposalsText: proposalsFile.text, proposalsSha: proposalsFile.sha,
@@ -139,10 +153,12 @@ async function load() {
     workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null
   };
   data.stage = companyStage(data.products);
-  data.waiting = waitingItems(data.products, data.videos, proposals);
+  data.waiting = waitingOf(data);
   sync.textContent = `Updated ${data.loadedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   return data;
 }
+
+const waitingOf = d => waitingItems(d.products, d.videos, d.proposals, { commands: d.commands, login: state.cfg.login });
 
 async function refresh(force = false) {
   if (!state.gh) { route(); return; }
@@ -150,6 +166,7 @@ async function refresh(force = false) {
   state.loading = load();
   try {
     state.data = await state.loading;
+    state.activity = new Map(); // only now: a page shown while loading keeps the data it was drawn from
     state.org = clone(state.data.org); state.orgDirty = false; state.newFiles = {}; state.orgAsks = [];
     state.wf = state.data.workflows && clone(state.data.workflows); state.wfDirty = false; state.wfErrors = [];
   } catch (e) { $('sync').textContent = 'Not connected'; toast(errText(e), true); state.data = null; }
@@ -173,7 +190,7 @@ async function postCommand(title, body) {
   await state.gh.ensureLabel(COMMAND_LABEL, '1d2bd8', 'A command from the CEO to the team (Factory Control)');
   const issue = await state.gh.createIssue(title, `${body}\n\n_Sent from Factory Control by the CEO on ${today()}._`, [COMMAND_LABEL]);
   toast(`Sent to the team as #${issue.number}. The Chief of Staff starts in a minute.`);
-  state.data?.commands.unshift(issue);
+  if (state.data) { state.data.commands.unshift(issue); state.data.waiting = waitingOf(state.data); }
   return issue;
 }
 const sendCommand = (title, body, button) => busy(button, () => postCommand(title, body));
@@ -192,9 +209,7 @@ function viewOverview() {
   const agents = d.org.departments.flatMap(dep => dep.members.filter(m => m.kind === 'agent').map(m => [dep, m]));
   const active = agents.filter(([dep, m]) => isMemberActive(dep, m)).length;
   const maxRing = Math.max(0, ...d.products.map(p => RING_BY_STAGE[p.stage] || 0));
-  const waiting = d.waiting.map(w => el('div', { class: 'item' },
-    el('div', { class: 'what' }, w.text),
-    el('div', { class: 'row' }, ...waitingActions(w))));
+  const waiting = d.waiting.map(waitingRow);
   const openCommands = d.commands.filter(i => i.state === 'open');
   return el('div', {},
     el('p', { class: 'muted small' }, `${d.org.company || 'Company'} · ${state.cfg.owner}/${state.cfg.repo}`),
@@ -205,9 +220,10 @@ function viewOverview() {
        [d.products.length, 'products'], [d.videos.length, 'videos'], [d.waiting.length + d.pulls.length, 'decisions and PRs for you'],
        [`Ring ${maxRing}`, `furthest release: ${ringName(d, maxRing).toLowerCase()}`]].map(([v, l]) => el('div', { class: 'kpi' }, el('b', {}, v), el('span', {}, l)))),
     el('div', { class: 'ladder', style: 'margin-top:18px' }, stages.map(x => el('div', { class: x.n < s.n ? 'past' : x.n === s.n ? 'now' : '' }, `${x.n} · ${x.name}`))),
+    portfolio(),
     el('section', { class: 'section' },
       el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : 'Nothing is waiting for you'),
-      ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'All gates, videos and proposals are decided.')])),
+      ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')])),
     el('section', { class: 'section' },
       el('h2', {}, `Pull requests to review: ${d.pulls.length}`),
       ...(d.pulls.length ? d.pulls.map(pr => el('div', { class: 'item' },
@@ -221,7 +237,15 @@ function viewOverview() {
       ...(openCommands.length ? openCommands.slice(0, 5).map(commandRow) : [el('p', { class: 'muted' }, 'No open commands.')])));
 }
 
+function waitingRow(w) {
+  return el('div', { class: 'item' }, el('div', { class: 'what' }, w.text), el('div', { class: 'row' }, ...waitingActions(w)));
+}
+
+// Items you act on in another page link there (the product, video or conversation).
+const OPEN_LABEL = { questions: 'Answer…', backlog: 'Review the backlog', alpha: 'Open the product', testers: 'Open the product', 'video-step': 'Read it', post: 'Open the video', reply: 'Reply' };
+
 function waitingActions(w) {
+  if (w.href) return [el('a', { class: 'buttonlike small', href: w.href }, OPEN_LABEL[w.kind] || 'Open')];
   if (w.kind === 'gate') {
     const gate = waitingGate(w.product.stage);
     return [el('button', { class: 'small', type: 'button', onclick: e => {
@@ -476,6 +500,7 @@ function viewProjects() {
   return el('div', {},
     el('div', { class: 'spread' }, el('h1', {}, 'Projects'),
       el('div', { class: 'row' },
+        el('a', { href: '#board', class: 'buttonlike' }, 'Board by department'),
         el('button', { class: 'ghost', type: 'button', onclick: newVideoDialog }, 'New video'),
         el('button', { type: 'button', onclick: newProductDialog }, 'New product'))),
     el('div', { class: 'chips', style: 'margin:16px 0' },
@@ -519,7 +544,6 @@ function readBlob(sha) {
   if (!blobCache.has(sha)) blobCache.set(sha, state.gh.blob(sha).catch(e => { blobCache.delete(sha); throw e; }));
   return blobCache.get(sha);
 }
-const docHref = (branch, path, hash = '') => `#doc?${new URLSearchParams({ b: branch, p: path, ...(hash ? { h: hash } : {}) })}`;
 const plain = md => md.replace(/<!--[\s\S]*?-->/g, '').replace(/[*_`#>|]/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\s+/g, ' ').trim();
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 // Main documents start with a Summary (docs/process.md, "Lean documents"); one still showing the template's is not written yet.
@@ -553,22 +577,240 @@ function viewProduct(slug) {
   const gate = waitingGate(p.stage), base = `apps/${slug}/`;
   const groups = groupDocs(p.files || [], base);
   const glance = el('div', { class: 'stack' }, el('p', { class: 'muted' }, 'Reading the requirements…'));
+  const now = el('div', { class: 'card nowcard' }, el('p', { class: 'muted' }, 'Working out who is on it…'));
+  const depts = el('div', { class: 'grid' }, el('p', { class: 'muted' }, 'Reading…'));
+  const stage = el('div', {}, el('p', { class: 'muted' }, 'Reading…'));
   fillRequirements(p, groups, glance);
+  activityFor(p).then(a => {
+    now.replaceChildren(...nowCard(p, a));
+    depts.replaceChildren(...(a.parts.length ? a.parts.map(part => departmentCard(p, a, part)) : [el('p', { class: 'muted' }, 'No department has work on it.')]));
+    stage.replaceChildren(stageSteps(p, a));
+  }).catch(e => { for (const box of [now, depts, stage]) box.replaceChildren(el('p', { class: 'bad' }, `Could not read it: ${errText(e)}. Press Refresh to try again.`)); });
   return el('div', {},
     backLink('#projects', 'Projects'),
     el('div', { class: 'spread' }, el('h1', {}, p.name), el('span', { class: `pill${(RING_BY_STAGE[p.stage] || 0) > 1 ? ' acc' : ''}` }, ringName(d, RING_BY_STAGE[p.stage] || 0))),
     p.idea ? el('p', { class: 'muted', style: 'margin-top:10px;max-width:70ch' }, p.idea) : null,
     el('div', { style: 'margin-top:14px' }, pipeline(PRODUCT_PHASES, phaseOf(p.stage))),
-    el('p', { class: 'muted small', style: 'margin-top:8px' }, `Stage: ${p.stage}`, gate ? ` · waiting for you: ${gate}` : '',
-      p.storiesTotal ? ` · ${p.storiesDone}/${p.storiesTotal} stories done` : '', ` · from branch ${p.branch}`),
     el('div', { class: 'row', style: 'margin-top:12px' },
       gate ? el('button', { class: 'small', type: 'button', onclick: e => { if (window.confirm(`Approve ${gate} for ${p.name}?`)) sendCommand(`[factory] Approve ${gate} for ${p.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: p.slug, gate }), e.currentTarget); } }, `Approve ${gate}`) : null,
       el('button', { class: gate ? 'ghost small' : 'small', type: 'button', onclick: e => sendCommand(`[factory] Next step for ${p.slug}`, COMMANDS.find(c => c.id === 'next').text({ product: p.slug }), e.currentTarget) }, 'Next step'),
+      el('button', { class: 'ghost small', type: 'button', onclick: () => askTeamDialog(p) }, 'Ask the team…'),
       el('a', { href: `https://github.com/${state.cfg.owner}/${state.cfg.repo}/tree/${encodeURIComponent(p.branch)}/apps/${p.slug}`, target: '_blank', rel: 'noopener' }, 'All files on GitHub')),
+    el('section', { class: 'section' }, el('h2', {}, 'Now'), now),
+    el('section', { class: 'section' }, el('h2', {}, 'Departments on it'),
+      el('p', { class: 'muted small', style: 'margin:-4px 0 12px;max-width:72ch' }, 'What each department is doing, what it needs from the others and what it delivers. Open any document to read it.'), depts),
+    el('section', { class: 'section' }, el('h2', {}, 'This stage, step by step'), stage),
     el('section', { class: 'section' }, el('h2', {}, 'Requirements at a glance'), glance),
-    el('section', { class: 'section' }, el('h2', {}, 'Documents'),
+    el('section', { class: 'section' }, el('h2', {}, 'All documents'),
       groups.length ? groups.map(g => el('div', { class: 'docgroup' }, el('h3', {}, g.name), docList(p.branch, g.docs)))
         : el('p', { class: 'muted' }, 'No documents yet.')));
+}
+
+// ---------- Activity: who is working on what (js/progress.js) ----------
+function activityFor(p) {
+  const cache = state.activity; // the cache of the data p comes from (refresh starts a new one)
+  if (cache.has(p.slug)) return cache.get(p.slug);
+  const run = (async () => {
+    const base = `apps/${p.slug}/`, files = p.files || [];
+    const docs = new Map();
+    await pool(files, 6, async ([path, sha]) => {
+      const rel = path.slice(base.length);
+      docs.set(rel, { written: isWritten(rel, await readBlob(sha)), sha, path });
+    });
+    const storyFiles = files.filter(([path]) => /\/docs\/stories\/STORY-/.test(path));
+    const stories = (await pool(storyFiles, 6, async ([path, sha]) => ({ ...parseStory(await readBlob(sha), path), path })))
+      .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+    const oq = files.find(([path]) => path === `${base}docs/open-questions.md`);
+    const questions = oq ? openQuestions(await readBlob(oq[1])) : [];
+    // A question whose answer is already sent no longer waits for the CEO (it stays listed, marked sent).
+    const unanswered = questions.filter(q => !answerSent(state.data.commands, p.slug, q));
+    const args = { product: p, docs, stories, questions: unanswered, workflows: state.data.workflows, org: state.data.org };
+    const result = productTasks(args);
+    return { ...result, docs, stories, questions, parts: departmentParts({ ...args, tasks: result.tasks }) };
+  })();
+  cache.set(p.slug, run);
+  run.catch(() => cache.delete(p.slug));
+  return run;
+}
+
+const STATE_LABEL = { doing: 'Doing', waiting: 'Waiting for you', blocked: 'Blocked', next: 'Next', 'if needed': 'If needed', done: 'Done', skipped: 'Skipped' };
+const DEPT_STATE = { working: 'Working on it', blocked: 'Blocked: staff silenced', next: 'Up next', 'done so far': 'Done so far', later: 'Later', silenced: 'Silenced' };
+// A document's short name: "ux.md", or "adr/" for a folder.
+const shortName = path => `${path.split('/').filter(Boolean).pop()}${path.endsWith('/') ? '/' : ''}`;
+const silencedNames = t => andList(t.who.map(w => w.title));
+
+function nowCard(p, a) {
+  const doing = a.tasks.filter(t => t.state === 'doing'), waiting = a.tasks.filter(t => t.state === 'waiting');
+  const stories = a.stories, done = stories.filter(s => s.status === 'done').length;
+  return [
+    el('p', { class: 'nowline' }, a.now),
+    el('div', { class: 'nowgrid' },
+      el('div', {}, el('span', { class: 'muted small' }, 'Stage'), el('b', {}, `${p.stage}${a.workflow ? ` · ${a.workflow.name}` : ''}`)),
+      el('div', {}, el('span', { class: 'muted small' }, 'Departments working'), el('b', {}, [...new Set(doing.map(t => t.deptName))].join(', ') || 'none')),
+      el('div', {}, el('span', { class: 'muted small' }, 'Waiting for you'), el('b', {}, waiting.length ? waiting.map(t => t.what).join('; ') : 'nothing')),
+      stories.length ? el('div', {}, el('span', { class: 'muted small' }, 'Stories'), el('b', {}, `${done} of ${stories.length} done${p.currentStory ? ` · now ${p.currentStory}${p.round ? ` (round ${p.round.n} of ${p.round.max})` : ''}` : ''}`)) : null,
+      a.questions.length ? el('div', {}, el('span', { class: 'muted small' }, 'Open questions'),
+        el('a', { href: docHref(p.branch, `apps/${p.slug}/docs/open-questions.md`) }, `${a.questions.length}${a.questions.some(q => q.blocking) ? ` (${a.questions.filter(q => q.blocking).length} blocking)` : ''}`)) : null,
+      p.lastLog ? el('div', {}, el('span', { class: 'muted small' }, 'Latest'), el('span', {}, `${p.lastLog.date}: ${p.lastLog.text}`)) : null),
+    a.questions.length ? el('div', { class: 'questions' },
+      el('h3', {}, `The team asks you (${a.questions.length})`),
+      el('ul', {}, a.questions.map(q => el('li', {},
+        el('div', {}, el('b', {}, `${q.id} `), q.blocking ? el('span', { class: 'pill acc' }, 'Blocking') : null, ' ', q.title),
+        answerControl(p, q))))) : null
+  ];
+}
+
+// "Answer…", or a link to the answer already sent (so a question is not answered twice by two parallel runs).
+function answerControl(p, q) {
+  const sent = answerSent(state.data.commands, p.slug, q);
+  if (sent) return el('a', { href: `#thread-${sent.number}` }, `Answer sent (#${sent.number})`);
+  return el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, 'Answer…');
+}
+
+// Answer one open question: sent to the Chief of Staff as a command, who records it in decisions.md and continues.
+function answerDialog(p, q) {
+  const text = el('textarea', { id: 'answer-text', style: 'min-height:120px', placeholder: 'Your answer in plain words, e.g. “(b): no reminders in the alpha.”' });
+  openDialog(close => [
+    el('h2', {}, `Answer ${q.id} for ${p.name}`),
+    el('p', {}, el('b', {}, q.title)),
+    q.details ? mdBlock(q.details, p.branch, `apps/${p.slug}/docs/open-questions.md`) : null,
+    el('label', {}, 'Your answer', text),
+    el('p', { class: 'muted small' }, 'The Chief of Staff writes it into the product’s decisions and continues the work.'),
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: async e => {
+        if (!text.value.trim()) { toast('Write your answer first.', true); return; }
+        if (!await sendCommand(answerTitle(p.slug, q), answerRequest(p.slug, q, text.value), e.currentTarget)) return;
+        close();
+        state.activity.delete(p.slug); // its tasks change: the question no longer waits for you
+        route();
+      } }, 'Send'))
+  ]);
+}
+
+// A link to one of the product's documents, marked written or not yet.
+function docChip(p, a, path) {
+  const written = outputState(path, a.docs), label = shortName(path);
+  const href = path.endsWith('/') ? `#product-${encodeURIComponent(p.slug)}` : docHref(p.branch, `apps/${p.slug}/${path}`);
+  return el('a', { class: `doc-chip${written ? ' ok' : ''}`, href, title: written ? 'Written' : 'Not written yet' },
+    el('span', { 'aria-hidden': 'true' }, written ? '✓ ' : '○ '), label, el('span', { class: 'sr' }, written ? ' (written)' : ' (not written yet)'));
+}
+
+function departmentCard(p, a, part) {
+  const current = part.tasks.filter(t => ['doing', 'blocked', 'next', 'waiting'].includes(t.state));
+  const pill = part.state === 'missing' ? el('span', { class: 'pill warn' }, `Missing: ${part.missing.map(shortName).join(', ')}`)
+    : el('span', { class: 'pill' }, DEPT_STATE[part.state] || part.state);
+  return el('div', { class: `card dept s-${part.state.replace(/\s+/g, '-')}` },
+    el('div', { class: 'spread head' }, el('h3', {}, part.deptName), pill),
+    current.length ? el('ul', { class: 'tasks' }, current.map(t => el('li', {},
+      el('span', { class: `tstate t-${t.state.replace(/\s+/g, '-')}` }, t.state === 'blocked' ? `Silenced: ${silencedNames(t)}` : STATE_LABEL[t.state] || t.state), ' ', el('b', {}, t.what),
+      t.who.length ? el('div', { class: 'muted small' }, t.who.map(w => `${w.title}${w.active === false ? ' (silenced)' : ''}`).join(', ')) : null)))
+      : el('p', { class: 'muted small' }, part.state === 'later' ? 'Nothing yet at this stage.' : 'Nothing in progress.'),
+    part.inputs.length ? el('div', { class: 'io' }, el('span', { class: 'muted small' }, 'Needs'), el('div', { class: 'chips mini' }, part.inputs.map(x => docChip(p, a, x.path)))) : null,
+    part.outputs.length ? el('div', { class: 'io' }, el('span', { class: 'muted small' }, 'Delivers'), el('div', { class: 'chips mini' }, part.outputs.map(x => docChip(p, a, x.path)))) : null);
+}
+
+function stageSteps(p, a) {
+  if (p.stage === 'launched') return el('p', { class: 'muted' }, 'Launched.');
+  if (p.stage === 'build') {
+    if (!a.stories.length) return el('p', { class: 'muted' }, 'No stories yet.');
+    return el('div', {},
+      el('p', { class: 'muted small', style: 'margin-bottom:10px' }, 'In Build, each story goes through “Build one story”: tests first, then code, checks, a test audit and a code review.'),
+      el('ol', { class: 'timeline' }, a.stories.map(s => el('li', { class: `st-${s.status === 'done' ? 'done' : s.id === p.currentStory || s.status === 'in-progress' ? 'active' : 'upcoming'}` },
+        el('b', {}, `${s.id} ${s.title}`), ' ', el('span', { class: 'muted small' }, s.status)))),
+      wfLink('build-story', 'See or change “Build one story”'));
+  }
+  if (!a.workflow) return el('p', { class: 'muted' }, 'No workflow for this stage.');
+  const agents = agentsOf(state.data.org);
+  return el('div', {},
+    el('ol', { class: 'timeline' }, a.steps.map(({ step, state: s }) => el('li', { class: `st-${s}` },
+      el('b', {}, step.name), ' ', el('span', { class: 'muted small' }, { done: 'done', active: 'now', upcoming: 'next', optional: 'if needed', skipped: 'skipped' }[s]),
+      el('div', { class: 'small muted' }, describeStep(step, agents, a.workflow.steps, state.data.workflows?.workflows || []))))),
+    wfLink(a.workflow.id, `See or change “${a.workflow.name}”`));
+}
+const wfLink = (id, label) => el('p', { style: 'margin-top:10px' }, el('a', { href: '#workflows', onclick: () => { state.wfSel = id; } }, label));
+
+// A free question or instruction about one product, to the Chief of Staff.
+function askTeamDialog(p) {
+  const text = el('textarea', { id: 'ask-team', style: 'min-height:120px', placeholder: `e.g. Why is ${p.name} still in ${p.stage}? Or: add offline support to the plan.` });
+  openDialog(close => [
+    el('h2', {}, `Ask the team about ${p.name}`),
+    el('p', { class: 'muted small' }, 'The Chief of Staff answers in the conversation and involves the right departments.'),
+    el('label', {}, 'Question or instruction', text),
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: async e => {
+        if (!text.value.trim()) { toast('Write your question first.', true); return; }
+        const issue = await sendCommand(`[factory] ${p.name}: ${text.value.trim().split('\n')[0].slice(0, 60)}`,
+          `About product \`${p.slug}\` (apps/${p.slug}, branch ${p.branch}):\n\n${text.value.trim()}`, e.currentTarget);
+        if (issue) { close(); location.hash = `#thread-${issue.number}`; }
+      } }, 'Send'))
+  ]);
+}
+
+// ---------- Overview: the portfolio ----------
+function portfolio() {
+  const d = state.data;
+  const rows = d.products.map(p => {
+    const now = el('span', { class: 'muted small' }, 'Reading…'), depts = el('span', { class: 'chips mini' });
+    const flag = el('span', {});
+    activityFor(p).then(a => {
+      now.textContent = a.now;
+      depts.replaceChildren(...[...new Set(a.tasks.filter(t => t.state === 'doing').map(t => t.deptName))].map(n => el('span', { class: 'chip' }, n)));
+      if (a.tasks.some(t => t.state === 'waiting')) flag.replaceChildren(el('span', { class: 'pill acc' }, 'Needs you'));
+    }).catch(() => { now.textContent = 'Could not be read. Press Refresh.'; });
+    return el('a', { class: 'prow', href: `#product-${encodeURIComponent(p.slug)}` },
+      el('div', { class: 'spread' }, el('b', {}, p.name), el('span', { class: 'row' }, flag, el('span', { class: 'pill' }, PRODUCT_PHASES[phaseOf(p.stage)] || p.stage))),
+      el('div', { class: 'segs mini', 'aria-hidden': 'true' }, PRODUCT_PHASES.map((_, i) => el('span', { class: i < phaseOf(p.stage) ? 'past' : i === phaseOf(p.stage) ? 'now' : '' }))),
+      now, depts);
+  });
+  const videos = d.videos.filter(v => v.stage !== 'posted').map(v => {
+    const t = videoTasks(v, d.org)[0];
+    return el('a', { class: 'prow', href: `#video-${encodeURIComponent(v.slug)}` },
+      el('div', { class: 'spread' }, el('b', {}, v.title), el('span', { class: 'row' }, t?.state === 'waiting' ? el('span', { class: 'pill acc' }, 'Needs you') : null, el('span', { class: 'pill' }, `Video · ${v.stage}`))),
+      el('span', { class: 'muted small' }, t ? `${t.deptName}: ${t.what}` : 'Nothing in progress.'));
+  });
+  return el('section', { class: 'section' },
+    el('div', { class: 'spread' }, el('h2', {}, 'Your software'), el('a', { href: '#board' }, 'Board by department')),
+    rows.length || videos.length ? el('div', { class: 'portfolio' }, rows, videos)
+      : el('p', { class: 'muted' }, 'No products yet. Start one in Projects → New product.'));
+}
+
+// ---------- Board: every task, by department ----------
+function viewBoard() {
+  const d = state.data; if (!d) return needsSetup();
+  const board = el('div', { class: 'board' }, el('p', { class: 'muted' }, 'Reading every product…'));
+  const subjects = [...d.products.map(p => [p.slug, p.name]), ...d.videos.map(v => [v.slug, v.title])];
+  const filter = el('select', { id: 'board-filter', 'aria-label': 'Which software' },
+    el('option', { value: 'all' }, 'All software and videos'), subjects.map(([v, n]) => el('option', { value: v, selected: state.boardFilter === v }, n)));
+  filter.addEventListener('change', () => { state.boardFilter = filter.value; route(); });
+  const next = el('input', { type: 'checkbox', id: 'board-next' }); next.checked = state.boardNext;
+  next.addEventListener('change', () => { state.boardNext = next.checked; route(); });
+  const unreadable = [];
+  Promise.all(d.products.map(p => activityFor(p).then(a => a.tasks).catch(e => { unreadable.push(`Could not read ${p.name}: ${errText(e)}. Press Refresh to try again.`); return []; }))).then(lists => {
+    // Work whose people are all silenced waits for you: only you can bring them back.
+    const blocked = t => (t.state === 'blocked' ? { ...t, dept: CEO.id, label: `Blocked: ${silencedNames(t)} ${t.who.length > 1 ? 'are' : 'is'} silenced` } : t);
+    const tasks = [...lists.flat().map(blocked), ...d.videos.flatMap(v => videoTasks(v, d.org))]
+      .filter(t => state.boardFilter === 'all' || t.product === state.boardFilter)
+      .filter(t => ['doing', 'waiting', 'blocked'].includes(t.state) || (state.boardNext && t.state === 'next'));
+    const columns = [CEO, ...d.org.departments.filter(x => x.id !== 'executive').map(x => ({ id: x.id, name: x.name, active: x.active !== false })), CHIEF];
+    const shown = columns.filter(c => tasks.some(t => t.dept === c.id));
+    board.replaceChildren(...(shown.length ? shown.map(c => {
+      const order = ['waiting', 'blocked', 'doing', 'next'];
+      const mine = tasks.filter(t => t.dept === c.id).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state));
+      return el('div', { class: `bcol${c.active === false ? ' off' : ''}` },
+        el('h3', {}, c.name, el('span', { class: 'muted small' }, ` ${mine.length}`)),
+        mine.map(t => el('a', { class: `bcard t-${t.state.replace(/\s+/g, '-')}`, href: t.kind === 'video' ? `#video-${encodeURIComponent(t.product)}` : `#product-${encodeURIComponent(t.product)}` },
+          el('span', { class: 'muted small' }, t.productName), el('b', {}, t.what),
+          t.who.length ? el('span', { class: 'small' }, t.who.map(w => w.title).join(', ')) : null,
+          el('span', { class: `tstate t-${t.state.replace(/\s+/g, '-')}` }, t.label || STATE_LABEL[t.state] || t.state))));
+    }) : [el('p', { class: 'muted' }, 'Nothing in progress. Send “Next step” on a product to get the team going.')]));
+    board.prepend(...unreadable.map(text => el('p', { class: 'bad' }, text)));
+  });
+  return el('div', {},
+    el('div', { class: 'spread' }, el('h1', {}, 'Board'),
+      el('div', { class: 'row' }, el('a', { href: '#projects' }, 'Software list'))),
+    el('p', { class: 'muted', style: 'margin:8px 0 14px;max-width:72ch' }, 'Every task in progress, by department. Worked out from each product’s stage, its workflow and the documents the team has written.'),
+    el('div', { class: 'row', style: 'margin-bottom:16px' }, filter, el('label', { class: 'check' }, next, 'Include what comes next')),
+    board);
 }
 
 // The PRD's summary and every story with its acceptance criteria, on one screen.
@@ -603,20 +845,10 @@ async function fillRequirements(p, groups, box) {
   }
 }
 
-// Links inside a document: other documents open here; anything else on GitHub (or the web).
-function linkFor(branch, docPath) {
-  return href => {
-    if (/^(https?:|mailto:)/i.test(href)) return { href, external: true };
-    if (href.startsWith('#')) return { anchor: href.slice(1) };
-    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return null; // javascript:, data: and other schemes are not links
-    const { path, hash } = resolvePath(docPath, href);
-    if (path.endsWith('.md')) return { href: docHref(branch, path, hash) };
-    return { href: `https://github.com/${state.cfg.owner}/${state.cfg.repo}/blob/${encodeURIComponent(branch)}/${path}`, external: true };
-  };
-}
+// Links inside a document: other documents open here; anything else on GitHub (or the web). See linkFor in markdown.js.
 function mdBlock(md, branch, docPath) {
   const box = el('div', { class: 'md' });
-  box.innerHTML = renderMarkdown(md, { link: linkFor(branch, docPath) }); // renderMarkdown escapes all text
+  box.innerHTML = renderMarkdown(md, { link: linkFor(state.cfg, branch, docPath) }); // renderMarkdown escapes all text
   box.addEventListener('click', e => {
     const a = e.target.closest('a[data-anchor]'); if (!a) return;
     e.preventDefault();
@@ -626,7 +858,7 @@ function mdBlock(md, branch, docPath) {
 }
 function inlineMd(text, branch, docPath) {
   const span = el('span', {});
-  span.innerHTML = renderMarkdown(text, { link: linkFor(branch, docPath) }).replace(/^<p>|<\/p>$/g, '');
+  span.innerHTML = renderMarkdown(text, { link: linkFor(state.cfg, branch, docPath) }).replace(/^<p>|<\/p>$/g, '');
   return span;
 }
 
@@ -883,7 +1115,7 @@ function viewSettings() {
           if (problem) { toast(problem, true); return; }
           saveCfg(fields); connect();
           const ok = await busy(e.currentTarget, async () => { const me = await state.gh.me(); saveCfg({ ...state.cfg, login: me.login }); return true; });
-          if (ok) { await refresh(true); checkSetup($('setup-result')); }
+          if (ok) { toast(`Connected to ${state.cfg.owner}/${state.cfg.repo} as ${state.cfg.login}.`); await refresh(true); checkSetup($('setup-result')); }
         } }, 'Save and test'))),
     el('div', { class: 'card' }, el('h3', {}, 'Setup check'), result,
       el('div', { class: 'row' }, el('button', { class: 'ghost small', type: 'button', onclick: () => checkSetup(result) }, 'Run the check'))),
@@ -957,9 +1189,25 @@ function viewWorkflows() {
           onclick: () => { state.wfEdit = !state.wfEdit; route(); } }, state.wfEdit ? 'Done editing' : 'Edit workflows'))),
     el('p', { class: 'muted', style: 'margin:8px 0 0;max-width:72ch' }, 'Who does what, in which order and when. The Chief of Staff follows these workflows; you can change them here, or describe a change to Claude (Ask Claude), who also updates the instructions behind it. Rules that protect the company (gates, tests before code, at most 3 rounds) are checked before you save.'),
     el('section', { class: 'section' }, el('h2', {}, 'How the company works'), architecture(d)),
-    el('section', { class: 'section', id: 'wf-panel' }, el('h2', {}, 'Workflows'), workflowPicker(wfs), w ? workflowPanel(w) : null),
+    el('section', { class: 'section', id: 'wf-panel' }, el('h2', {}, 'Workflows'), workflowGuide(), workflowPicker(wfs), w ? workflowPanel(w) : null),
     el('section', { class: 'section' }, el('h2', {}, 'Who works with whom'), whoWorksWithWhom()),
     unsavedWorkflowsBar());
+}
+
+function workflowGuide() {
+  return el('details', { class: 'card guide' },
+    el('summary', {}, el('b', {}, 'How to read and change a workflow')),
+    el('div', { class: 'stack small', style: 'margin-top:12px' },
+      el('p', {}, 'A workflow is a list of steps, done from top to bottom. Each row is one step; the coloured columns show who takes part. Under each step, a sentence says in plain words what happens.'),
+      el('ul', { class: 'plain' },
+        Object.entries(KIND_LABELS).map(([k, l]) => el('li', {}, el('span', { class: `chip k-${k}` }, l), ' ', KIND_HELP[k]))),
+      el('ul', {},
+        el('li', {}, el('b', {}, 'Only if'), ': the step happens only when its condition holds, for example “the product handles personal data”.'),
+        el('li', {}, el('b', {}, 'At the same time'), ': team members in one step can work in parallel, and a step can start together with the one before it.'),
+        el('li', {}, el('b', {}, 'Needs and produces'), ': the documents a step reads and writes. The product pages use them to show what each department needs and delivers.'),
+        el('li', {}, el('b', {}, 'Go back and try again'), ': a step can send the work back to an earlier step, for example when a review asks for changes, at most a set number of times.'),
+        el('li', {}, el('b', {}, 'required'), ': a step that protects the company (gates, tests before code, reviews). You can rename and describe it, but not remove it.')),
+      el('p', {}, 'To change one: press “Edit workflows”, then Edit, ↑ ↓, “+ Step after” or Delete on a step, and Save. Or describe the change in words with “Ask Claude”.')));
 }
 
 function architecture(d) {
@@ -1048,12 +1296,10 @@ function stepRow(w, s, i, lanes, agents, rules) {
     el('div', { class: 'sname' }, el('span', { class: `num k-${s.kind}` }, i + 1), el('b', {}, s.name),
       req ? el('span', { class: 'lock', title: `Required: ${req.why}` }, 'required') : null,
       s.parallel && (s.agents || []).length > 1 ? el('span', { class: 'lock' }, 'in parallel') : null),
-    together ? el('div', { class: 'small muted' }, '⇉ at the same time as the step above') : null,
-    s.when ? el('div', { class: 'small' }, el('i', {}, `Only if ${s.when}`)) : null,
-    s.does ? el('div', { class: 'small' }, s.does) : null,
-    s.run?.length ? el('div', { class: 'small muted' }, 'Runs ', s.run.flatMap((c, k) => (k ? [' · ', el('code', {}, c)] : [el('code', {}, c)]))) : null,
-    s.writes?.length ? el('div', { class: 'small muted' }, `Writes ${s.writes.join(', ')}`) : null,
-    loopTo ? el('div', { class: 'small loopnote' }, `↺ Back to “${loopTo.name}” if ${s.loop.when}${s.loop.max ? ` · at most ${s.loop.max} rounds` : ''}`) : null,
+    together ? el('div', { class: 'small muted' }, '⇉ starts together with the step above') : null,
+    el('div', { class: 'small plainstep' }, describeStep(s, agents, steps, state.wf.workflows)),
+    s.run?.length ? el('details', { class: 'small muted' }, el('summary', {}, 'Checks it runs'), s.run.map(c => el('div', {}, el('code', {}, c)))) : null,
+    loopTo ? el('div', { class: 'small loopnote' }, `↺ May go back to “${loopTo.name}”${s.loop.max ? `, at most ${s.loop.max} time${s.loop.max === 1 ? '' : 's'}` : ''}`) : null,
     silenced.length ? el('div', { class: 'small warn' }, `Silenced: ${silenced.map(a => agents[a].title).join(', ')}. Skipped until you switch them on.`) : null,
     el('div', { class: 'who-inline' }, whoInline(s, agents)),
     state.wfEdit ? el('div', { class: 'row stools' },
@@ -1074,22 +1320,22 @@ function stepDialog(w, index, insertAt) {
   const req = editing ? requiredRule(rules, w.id, s.id) : null;
   const f = {
     name: el('input', { id: 'st-name', value: s.name || '', placeholder: 'e.g. Quick UX sketch' }),
-    kind: el('select', { id: 'st-kind', disabled: !!req }, Object.entries(rules.kinds).map(([k, text]) => el('option', { value: k, selected: s.kind === k }, `${KIND_LABELS[k] || k}: ${text}`))),
+    kind: el('select', { id: 'st-kind', disabled: !!req }, Object.keys(rules.kinds).map(k => el('option', { value: k, selected: s.kind === k }, KIND_LABELS[k] || k))),
     gate: el('input', { id: 'st-gate', value: s.gate || '', placeholder: 'e.g. G1, or Video', disabled: !!req?.gate }),
     workflow: el('select', { id: 'st-workflow', disabled: !!req?.workflow_ref }, state.wf.workflows.filter(x => x.id !== w.id).map(x => el('option', { value: x.id, selected: s.workflow === x.id }, x.name))),
     run: el('textarea', { id: 'st-run', placeholder: 'One command per line, e.g. scripts/gate.sh apps/<slug>' }),
-    does: el('textarea', { id: 'st-does', placeholder: 'What this step produces' }),
-    when: el('input', { id: 'st-when', value: s.when || '', placeholder: 'Leave empty if it always happens' }),
-    reads: el('input', { id: 'st-reads', value: (s.reads || []).join(', '), placeholder: 'e.g. docs/prd.md' }),
+    does: el('textarea', { id: 'st-does', placeholder: 'One sentence, e.g. Sketches the two main screens to test the idea.' }),
+    when: el('input', { id: 'st-when', value: s.when || '', placeholder: 'e.g. the product handles personal data. Leave empty if it always happens.' }),
+    reads: el('input', { id: 'st-reads', value: (s.reads || []).join(', '), placeholder: 'e.g. docs/prd.md, docs/market.md' }),
     writes: el('input', { id: 'st-writes', value: (s.writes || []).join(', '), placeholder: 'e.g. docs/ux.md' })
   };
   f.run.value = (s.run || []).join('\n'); f.does.value = s.does || '';
   const check = (id, on, text) => { const c = el('input', { type: 'checkbox', id }); c.checked = !!on; return [c, el('label', { class: 'check' }, c, text)]; };
-  const [parallel, parallelL] = check('st-parallel', s.parallel, 'The agents work at the same time');
-  const [alongside, alongsideL] = check('st-alongside', s.alongside_previous, 'Runs at the same time as the step before');
-  const [hasLoop, hasLoopL] = check('st-loop', s.loop, 'Repeat: go back to an earlier step when a condition holds');
+  const [parallel, parallelL] = check('st-parallel', s.parallel, 'They work at the same time (otherwise one after another)');
+  const [alongside, alongsideL] = check('st-alongside', s.alongside_previous, 'Start together with the step before, without waiting for it');
+  const [hasLoop, hasLoopL] = check('st-loop', s.loop, 'If it isn’t good enough, go back and try again');
   const agentBoxes = [];
-  const agentsField = el('fieldset', { class: 'pick' }, el('legend', {}, 'Agents'),
+  const agentsField = el('fieldset', { class: 'pick' }, el('legend', {}, 'Who does it?'),
     org.departments.filter(d => d.members.some(m => m.kind === 'agent')).map(d => el('div', {},
       el('div', { class: 'small muted' }, d.name),
       el('div', { class: 'row' }, d.members.filter(m => m.kind === 'agent').map(m => {
@@ -1099,27 +1345,52 @@ function stepDialog(w, index, insertAt) {
       })))));
   const before = editing ? w.steps.slice(0, index) : w.steps.slice(0, insertAt);
   const backTo = el('select', { id: 'st-back' }, before.map(x => el('option', { value: x.id, selected: s.loop?.back_to === x.id }, `Back to: ${x.name}`)),
-    el('option', { value: '__self', selected: editing && s.loop?.back_to === s.id }, 'Repeat this step'));
+    el('option', { value: '__self', selected: editing && s.loop?.back_to === s.id }, 'Do this step again'));
   const loopWhen = el('input', { id: 'st-loop-when', value: s.loop?.when || '', placeholder: 'e.g. the review asks for changes' });
-  const loopMax = el('select', { id: 'st-loop-max' }, [['', 'No limit (repeat for each item)'], ['1', 'At most 1 round'], ['2', 'At most 2 rounds'], ['3', 'At most 3 rounds']]
+  const loopMax = el('select', { id: 'st-loop-max' }, [['', 'No limit (once for each item, e.g. each story)'], ['1', 'At most 1 more try'], ['2', 'At most 2 tries'], ['3', 'At most 3 tries']]
     .map(([v, t]) => el('option', { value: v, selected: String(s.loop?.max ?? '') === v }, t)));
-  const L = (label, field) => el('label', {}, label, field);
+  const L = (label, field, help) => el('label', {}, label, field, help ? el('span', { class: 'help' }, help) : null);
   const sections = {
     agents: el('div', { class: 'stack' }, agentsField, parallelL),
-    gate: L('Gate', f.gate), workflow: L('Workflow to run', f.workflow), chief: L('Commands the Chief of Staff runs', f.run)
+    gate: L('Which gate?', f.gate, 'For example G1. Only you can approve it.'), workflow: L('Which workflow runs here?', f.workflow),
+    chief: L('Checks Claude runs (optional)', f.run, 'Commands, one per line. Leave empty if Claude just coordinates or records.')
   };
-  const loopBox = el('div', { class: 'stack' }, backTo, L('When', loopWhen), loopMax);
+  const kindHelp = el('span', { class: 'help' });
+  const loopBox = el('div', { class: 'stack' }, L('Go back to', backTo), L('When?', loopWhen), L('How many times at most?', loopMax, 'The company rule is at most 3 tries; then the Chief of Staff asks you.'));
+  const preview = el('p', { class: 'plainstep preview' });
+  const draft = () => {
+    const x = { ...s, name: f.name.value.trim() || 'this step', kind: f.kind.value };
+    for (const k of ['agents', 'parallel', 'gate', 'workflow', 'run', 'does', 'when', 'reads', 'writes', 'alongside_previous', 'loop']) delete x[k];
+    if (x.kind === 'agents') { x.agents = agentBoxes.filter(c => c.checked).map(c => c.value); if (parallel.checked) x.parallel = true; }
+    if (x.kind === 'gate') x.gate = f.gate.value.trim();
+    if (x.kind === 'workflow') x.workflow = f.workflow.value;
+    if (x.kind === 'chief') { const run = f.run.value.split('\n').map(y => y.trim()).filter(Boolean); if (run.length) x.run = run; }
+    if (f.does.value.trim()) x.does = f.does.value.trim().replace(/\s+/g, ' ');
+    if (f.when.value.trim()) x.when = f.when.value.trim();
+    if (alongside.checked) x.alongside_previous = true;
+    if (csv(f.reads.value).length) x.reads = csv(f.reads.value);
+    if (csv(f.writes.value).length) x.writes = csv(f.writes.value);
+    if (hasLoop.checked) {
+      x.loop = { back_to: backTo.value === '__self' ? x.id || '__self' : backTo.value, when: loopWhen.value.trim() };
+      if (loopMax.value) x.loop.max = Number(loopMax.value);
+    }
+    return x;
+  };
   const sync = () => {
     for (const [k, node] of Object.entries(sections)) node.hidden = f.kind.value !== k;
     loopBox.hidden = !hasLoop.checked;
+    kindHelp.textContent = KIND_HELP[f.kind.value] || '';
+    preview.textContent = describeStep(draft(), agentsOf(org), w.steps, state.wf.workflows);
   };
-  f.kind.addEventListener('change', sync); hasLoop.addEventListener('change', sync); sync();
   openDialog(close => [
     el('h2', {}, editing ? `Edit “${s.name}”` : `Add a step to ${w.name}`),
     req ? el('p', { class: 'small note' }, el('b', {}, 'Required step. '), req.why, ' You can rename it, describe it, add agents and set conditions, but not remove it or change what kind of step it is.') : null,
-    L('Name', f.name), L('Kind', f.kind), ...Object.values(sections),
-    L('What it does', f.does), L('Only if (condition)', f.when), alongsideL,
-    L('Reads (comma-separated paths)', f.reads), L('Writes (comma-separated paths)', f.writes),
+    el('div', { class: 'card previewbox' }, el('span', { class: 'muted small' }, 'In plain words'), preview),
+    L('Step name', f.name), el('label', {}, 'What kind of step is it?', f.kind, kindHelp), ...Object.values(sections),
+    L('What happens in this step?', f.does),
+    L('Only do it if… (optional)', f.when, 'A condition in plain words. Leave empty if the step always happens.'), alongsideL,
+    L('Needs these documents (optional)', f.reads, 'Paths inside the product folder, separated by commas. A folder ends with /.'),
+    L('Produces these documents (optional)', f.writes, 'They show up as what each department delivers on the product pages.'),
     hasLoopL, loopBox,
     el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
       el('button', { type: 'button', onclick: () => {
@@ -1148,6 +1419,10 @@ function stepDialog(w, index, insertAt) {
         close(); wfChanged();
       } }, editing ? 'Apply' : 'Add step'))
   ]);
+  for (const x of [...Object.values(f), parallel, alongside, hasLoop, backTo, loopWhen, loopMax, ...agentBoxes]) {
+    x.addEventListener('input', sync); x.addEventListener('change', sync);
+  }
+  sync();
 }
 
 function workflowSettingsDialog(w) {
@@ -1274,7 +1549,7 @@ async function saveWorkflows(button) {
 // ---------- routing ----------
 async function route() {
   const hash = location.hash.slice(1) || 'overview';
-  const tab = hash.startsWith('thread-') ? 'team' : /^(product-|video-|doc\?|company-docs$)/.test(hash) ? 'projects' : hash;
+  const tab = hash.startsWith('thread-') ? 'team' : /^(product-|video-|doc\?|company-docs$|board$)/.test(hash) ? 'projects' : hash;
   for (const a of document.querySelectorAll('#tabs a')) {
     if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
@@ -1287,6 +1562,7 @@ async function route() {
     : hash.startsWith('video-') ? viewVideo(decodeURIComponent(hash.slice(6)))
     : hash.startsWith('doc?') ? viewDoc(new URLSearchParams(hash.slice(4)))
     : hash === 'company-docs' ? viewCompanyDocs()
+    : hash === 'board' ? viewBoard()
     : (views[tab] || viewOverview)();
   view.replaceChildren(node);
 }

@@ -2,15 +2,36 @@
 
 An installable app (PWA) for running the **Factory** AI company from a phone or a computer:
 
-- **Overview**: the company's stage, what waits for you (gates, video approvals, proposals), pull requests to merge, and conversations with the team.
+- **Overview**: the company's stage, pull requests to merge, conversations with the team, and **Waiting for you**: one
+  list of everything that needs you, counted in the heading. It holds gates to approve, open questions to answer (per
+  product, saying how many block the team), a backlog to approve in Plan, the product to try in internal alpha (until
+  the alpha log has a dated session), testers to invite in external testing, a video's brief or script to approve once
+  it is written, a final cut to approve or a video to post, proposals to decide, and conversations where the team
+  replied last and waits for you (not while its run is still working). In external testing, inviting testers counts
+  as done once the status Log, after the G4 approval, says the testers were invited. Every product or video marked "Needs you" is in it.
 - **Organisation**: every department and agent. Switch them on or off (silenced agents can't run), edit roles, move or remove staff, and add agents or departments. All changes are saved together as one commit.
 - **Workflows**: how the company works.
   - An architecture view: you, GitHub and the team, with live numbers.
   - Every workflow as swimlanes: who does each step, when, and what it hands on.
   - A "who works with whom" view for each agent.
   - Editing: add, remove, reorder or reassign steps, set conditions and retry loops, or create a new workflow (blank or copied) and run it.
+  - Plain words: each step is described in a sentence (who does it, what it needs and produces, when it goes back), the editor asks simple questions and shows the sentence as you type, and “How to read and change a workflow” explains the terms.
   - Rules that protect the company (gates, tests before code, separation of duties, at most 3 rounds) come from Factory's
     `company/workflow-rules.json` and are checked before saving.
+- **Your software** (Overview): every product and video with its stage, what is happening now, which departments are on it and whether it needs you.
+- **Product cockpit** (open a product): what is happening now, each department's part (what it is doing, what it needs from the others and what it delivers, each document marked written or not yet), the current stage step by step, the requirements at a glance and every document, readable. Worked out from the workflows (who does each step, what it reads and writes) and the files the team has written.
+  - "Written" means the team wrote it: a file the template copied (`_template.md`, `0000-template.md`, `.gitkeep`, a
+    Summary still in italics, a backlog without a story, an alpha log without a dated session, a changelog with only
+    `[Unreleased]`) does not count.
+  - Your steps are never guessed done: "Answer the open questions" is done when none are left, "Use the product" when
+    the alpha log has a session, and any other step of yours waits for you once the team reaches it.
+  - A department that still owes a document from an earlier stage shows "Missing: …". Work whose people are all
+    silenced shows "Silenced: …" and, on the board, sits in your column as blocked: only you can bring them back.
+  - **Answer questions in the app**: "Now" lists the product's open questions with the team's options. Press
+    *Answer…*, write your answer and *Send*: it goes to the Chief of Staff as a command, who records it in
+    `decisions.md` and continues. The app never edits the documents itself. A question with its answer sent shows
+    "Answer sent (#n)" and no longer counts as waiting for you.
+- **Board by department** (Projects → Board): every task in progress across all products and videos, one column per department and one for you, with a filter per product.
 - **Projects**: products grouped by type, read from every working branch so you also see products still in progress, plus videos. You can create a new product or video from the company templates.
 - **Ask Claude**: describe a change to teams, roles, interactions or workflows in plain words (Organisation, Workflows or Team). The Chief of Staff makes it with Factory's `/change-setup` skill, keeps the company rules, and opens a pull request for you to merge.
 - **Documents, readable**: open a product to see its requirements at a glance (the PRD's summary and every story with its acceptance criteria) and every document the team wrote, grouped as requirements, market, design and architecture, quality, and status and decisions, each rendered as a page rather than Markdown. Main documents that are still the template say "Not written yet". Videos show their brief, script and storyboard; Projects → Company documents shows proposals, growth and finance reports and the playbooks. Documents are read from the branch where the team is working.
@@ -65,7 +86,7 @@ repositories get 2,000 free minutes a month on GitHub Free. The app itself is ho
 | Silence an agent or department | `"active": false` in org.json; Factory's `guard-agents.py` hook then blocks it |
 | Accept, park or reject a proposal | rewrites its `Status` and `Decision` lines in `company/proposals.md` |
 | New product or video | renders `templates/app` or `templates/video` into `apps/<slug>` or `studio/<slug>` on `main`, and can start discovery |
-| Approve a gate, *Next step*, any command | opens an issue labelled `factory-command`; the `factory-command` workflow runs the Chief of Staff |
+| Approve a gate, *Next step*, answer a question, any command | opens an issue labelled `factory-command`; the `factory-command` workflow runs the Chief of Staff |
 | Reply in a thread | an issue comment starting with `@claude` |
 | Merge | merges the pull request (after checking it has no conflicts) |
 
@@ -81,6 +102,9 @@ node --test tests/*.test.js                # unit tests (set FACTORY_DIR=../fact
 FACTORY_DIR=../factory node tests/e2e.mjs  # browser test against a fake GitHub API (needs Playwright)
 ```
 
+- `js/progress.js`: who is working on what, which documents are written, and where each workflow stands (no network,
+  no DOM).
+- `js/markdown.js`: the document renderer and its link policy.
 - `js/model.js`: parsing and rules, with no network and no DOM. It mirrors `scripts/company-dashboard.py` and
   `scripts/workflows.py` (`validate`) in Factory, so keep them in step.
 - `js/github.js`: a small client for the GitHub REST API.
