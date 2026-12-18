@@ -4,10 +4,11 @@ import {
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
-  answerTitle, answerSent, answerRequest, andList
+  answerTitle, answerSent, answerRequest, andList, neverSkipped
 } from './model.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
+import { parseRuns, changesFrom, storyKpis, parseResources, summarise, formatCount, formatMinutes, formatHours, formatPercent, formatCost, kindName } from './kpi.js';
 
 // ---------- small helpers ----------
 const $ = id => document.getElementById(id);
@@ -68,7 +69,8 @@ async function pool(items, n, fn) {
 const state = {
   cfg: loadCfg(), gh: null, data: null, loading: null,
   org: null, orgDirty: false, newFiles: {}, orgAsks: [], activity: new Map(), boardFilter: 'all', boardNext: false, typeFilter: 'all',
-  wf: null, wfDirty: false, wfSel: 'product', wfEdit: false, wfAgent: 'developer', wfErrors: []
+  wf: null, wfDirty: false, wfSel: 'product', wfEdit: false, wfAgent: 'developer', wfErrors: [],
+  kpi: null, kpiPeriod: '30'
 };
 
 function loadCfg() { try { return JSON.parse(localStorage.getItem(CFG_KEY)) || {}; } catch { return {}; } }
@@ -220,6 +222,7 @@ function viewOverview() {
        [d.products.length, 'products'], [d.videos.length, 'videos'], [d.waiting.length + d.pulls.length, 'decisions and PRs for you'],
        [`Ring ${maxRing}`, `furthest release: ${ringName(d, maxRing).toLowerCase()}`]].map(([v, l]) => el('div', { class: 'kpi' }, el('b', {}, v), el('span', {}, l)))),
     el('div', { class: 'ladder', style: 'margin-top:18px' }, stages.map(x => el('div', { class: x.n < s.n ? 'past' : x.n === s.n ? 'now' : '' }, `${x.n} · ${x.name}`))),
+    performanceCard(),
     portfolio(),
     el('section', { class: 'section' },
       el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : 'Nothing is waiting for you'),
@@ -1066,6 +1069,15 @@ function viewTeam() {
       ...(d.commands.length ? d.commands.map(commandRow) : [el('p', { class: 'muted' }, 'No commands sent yet.')])));
 }
 
+// The pull request of a command: the merged one the KPIs found, or an open one on the action's claude/issue-<n>- branch.
+function threadPull(n) {
+  const change = state.kpi?.value?.changes.find(c => c.number === n);
+  const pr = change?.pr || (state.data?.pulls || []).find(p => p.head?.ref?.startsWith(`claude/issue-${n}-`));
+  if (!pr) return null;
+  return el('p', { class: 'small', style: 'margin-top:8px' }, el('a', { href: pr.html_url, target: '_blank', rel: 'noopener' }, `Pull request #${pr.number}`),
+    pr.merged_at ? ` · merged ${new Date(pr.merged_at).toLocaleString()}${change?.hours != null ? `, ${formatHours(change.hours)} after you sent it` : ''}` : ' · open');
+}
+
 async function viewThread(n) {
   const wrap = el('div', {}, el('p', { class: 'muted' }, 'Loading the conversation…'));
   (async () => {
@@ -1076,6 +1088,7 @@ async function viewThread(n) {
       wrap.replaceChildren(
         el('p', {}, el('a', { href: '#team' }, '← Team')),
         el('div', { class: 'spread' }, el('h2', {}, issue.title.replace(/^\[factory\]\s*/, '')), el('a', { href: issue.html_url, target: '_blank', rel: 'noopener' }, 'Open on GitHub')),
+        threadPull(n),
         el('div', { class: 'thread', style: 'margin-top:16px' },
           el('div', { class: 'msg ceo' }, el('span', { class: 'who' }, `You · ${new Date(issue.created_at).toLocaleString()}`), issue.body || ''),
           comments.map(c => el('div', { class: `msg${c.user.login === me ? ' ceo' : ''}` },
@@ -1092,6 +1105,188 @@ async function viewThread(n) {
     } catch (e) { wrap.replaceChildren(el('p', { class: 'muted' }, errText(e))); }
   })();
   return wrap;
+}
+
+// ---------- KPIs ----------
+// Read only when the KPI screen or the Overview's Performance card asks (never in load()), once per load of the
+// company: Refresh replaces state.data, and with it this data.
+const METRICS_BRANCH = 'factory-metrics', RUNS_PATH = 'metrics/runs.jsonl';
+const PERIODS = [['30', 'Last 30 days'], ['90', 'Last 90 days'], ['all', 'All time']];
+const NO_RUNS = 'Time and tokens per change come from the run records Factory keeps on its factory-metrics branch. ' +
+  'They start with the first command after Factory PR #6 ("PM as resource steward, KPI data") is merged.';
+
+// runs.jsonl through the git tree and blob (the contents API can't send a file over 1 MB). No branch or file: none.
+async function readRuns(gh) {
+  let tree;
+  try { tree = await gh.tree(METRICS_BRANCH); }
+  catch (e) { if (e.status === 404 || e.status === 409 || e.status === 422) return { none: true, runs: [], skipped: 0 }; throw e; }
+  const entry = (tree.tree || []).find(t => t.path === RUNS_PATH && t.type === 'blob');
+  if (!entry) return { none: true, runs: [], skipped: 0 };
+  return { none: false, ...parseRuns(await gh.blob(entry.sha)) };
+}
+
+// A product's stories and resource plan, from its live copy (the blob cache keeps them).
+async function readProductKpis(gh, p) {
+  const base = `apps/${p.slug}/`;
+  try {
+    const stories = await pool(p.files.filter(([path]) => path.startsWith(`${base}docs/stories/STORY-`)), 6, async ([path, sha]) => parseStory(await gh.blob(sha), path));
+    const plans = p.files.filter(([path]) => path === `${base}docs/resources.md` || (path.startsWith(`${base}docs/resources/`) && path.endsWith('.md')));
+    const savings = { tokens: 0, minutes: 0, rows: 0 };
+    for (const r of await pool(plans, 4, async ([, sha]) => parseResources(await gh.blob(sha)))) for (const k in savings) savings[k] += r[k];
+    return { slug: p.slug, name: p.name, stories, story: storyKpis(stories), savings };
+  } catch (e) { return { slug: p.slug, name: p.name, error: errText(e) }; }
+}
+
+function loadKpis() {
+  const d = state.data, gh = state.gh;
+  if (state.kpi?.data === d) return state.kpi.promise;
+  const promise = (async () => {
+    const [runs, issues, pulls, products] = await Promise.all([
+      readRuns(gh), gh.allIssues(COMMAND_LABEL), gh.closedPulls(), pool(d.products, 4, p => readProductKpis(gh, p))
+    ]);
+    const slugs = new Set([...d.products.map(p => p.slug), ...d.videos.map(v => v.slug)]);
+    const changes = changesFrom({ issues, pulls, runs: runs.runs, slugs });
+    const readable = products.filter(p => !p.error);
+    const savings = { tokens: 0, minutes: 0, rows: 0 };
+    for (const p of readable) for (const k in savings) savings[k] += p.savings[k];
+    return { runs, changes, products, story: storyKpis(readable.flatMap(p => p.stories)), savings, unreadable: products.filter(p => p.error) };
+  })();
+  state.kpi = { data: d, promise, value: null };
+  const mine = state.kpi;
+  promise.then(v => { mine.value = v; }, () => { if (state.kpi === mine) state.kpi = null; }); // a failed read is tried again
+  return promise;
+}
+
+const sinceOf = period => (period === 'all' ? null : new Date(Date.now() - Number(period) * 24 * 3600e3));
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const savingsText = s => (s.rows ? `≈ ${formatCount(s.tokens)} tokens, ${formatMinutes(s.minutes)}` : '—');
+const productName = slug => state.data.products.find(p => p.slug === slug)?.name || state.data.videos.find(v => v.slug === slug)?.title || slug;
+const shortTitle = t => String(t || '').replace(/^\[factory\]\s*/i, '');
+
+function tile(title, value, sub, explain) {
+  return el('div', { class: 'tile' }, el('h3', {}, title), el('b', { class: 'value' }, value), sub ? el('p', { class: 'sub small' }, sub) : null,
+    el('p', { class: 'muted small' }, explain));
+}
+
+// The six headline numbers. s: summarise() for the period; k: loadKpis().
+function kpiTiles(s, k) {
+  const runsReason = k.runs.none ? 'no run data yet' : 'no runs recorded in this period';
+  const st = k.story, sv = k.savings, kinds = s.tokenKinds;
+  const unread = k.unreadable.length ? ` Could not read ${andList(k.unreadable.map(p => p.name))}.` : '';
+  return el('div', { class: 'tiles' },
+    tile('Time per change', formatHours(s.hoursMedian),
+      s.hoursMedian === null ? 'no merged changes in this period' : `average ${formatHours(s.hoursAverage)} · ${plural(s.merged, 'merged change', 'merged changes')}`,
+      'Median time from sending a command to merging its pull request.'),
+    tile('Agent time per change', formatMinutes(s.agentMinutesMedian),
+      s.agentMinutesMedian === null ? runsReason : `${formatMinutes(s.agentMinutes)} in all, over ${plural(s.runs, 'run', 'runs')}`,
+      'Median time the agents worked on one change, over all its runs on GitHub.'),
+    tile('Tokens per change', formatCount(s.tokensMedian),
+      s.tokensMedian === null ? runsReason : [`total ${formatCount(s.tokensTotal)}`,
+        el('span', { class: 'muted' }, ` · Input ${formatCount(kinds.input)} · Output ${formatCount(kinds.output)} · Cache read ${formatCount(kinds.cacheRead)} · Cache write ${formatCount(kinds.cacheWrite)}`)],
+      'Median tokens one change used, all four kinds together.'),
+    tile('Defects after completion', formatPercent(st.defectRate),
+      `${st.doneFeatures ? `${plural(st.defects, 'bug', 'bugs')} in ${plural(st.doneFeatures, 'done story', 'done stories')}` : 'no done stories yet'} · all-time`,
+      `Bugs found in stories that were already done, per done story. Lower is better.${unread}`),
+    tile('First-pass yield', formatPercent(st.firstPassYield),
+      `${st.withRounds ? `${st.firstPass} of ${st.withRounds} done stories built in one round` : 'no done story says its build rounds yet'}${st.noRounds ? ` (${plural(st.noRounds, 'done story does', 'done stories do')} not say)` : ''} · all-time`,
+      `Done stories that passed tests and review the first time. Higher is better.${unread}`),
+    tile('PM savings', savingsText(sv),
+      `${sv.rows ? `${plural(sv.rows, 'decision', 'decisions')} in the resource plans` : 'nothing skipped or shrunk yet'} · estimates · all-time`,
+      `Optional work the project manager skipped or shrank, by its own estimate. Tests, reviews and your approvals are never skipped.${unread}`));
+}
+
+// A table that becomes one block per row on a phone: each cell carries its column's name (shown there by CSS).
+function table(head, rows, caption) {
+  for (const tr of rows) {
+    let col = 0;
+    for (const cell of tr.children) { if (!cell.hasAttribute('data-label')) cell.dataset.label = head[col] || ''; col += Number(cell.getAttribute('colspan') || 1); }
+  }
+  return el('div', { class: 'tablewrap' }, el('table', { class: 'kpitable' },
+    caption ? el('caption', {}, caption) : null,
+    el('thead', {}, el('tr', {}, head.map(h => el('th', { scope: 'col' }, h)))), el('tbody', {}, rows)));
+}
+
+function byProductTable(s, k) {
+  const of = new Map(s.byProduct.map(p => [p.slug, p]));
+  const none = () => [0, 1, 2].map(() => el('td', { class: 'muted' }, '—')); // no stories or resource plan
+  const stats = p => [String(p?.changes ?? 0), formatHours(p?.hoursMedian ?? null), formatCount(p?.tokensMedian ?? null)];
+  const rows = k.products.map(p => el('tr', {}, el('th', { scope: 'row' }, el('a', { href: `#product-${encodeURIComponent(p.slug)}` }, p.name)),
+    stats(of.get(p.slug)).map(v => el('td', {}, v)),
+    p.error ? el('td', { colspan: 3, class: 'warn', 'data-label': 'Stories and savings' }, `Could not read the stories or resource plan: ${p.error}`)
+      : [el('td', {}, p.story.doneFeatures ? `${formatPercent(p.story.defectRate)} (${p.story.defects} of ${p.story.doneFeatures})` : '—'),
+         el('td', {}, p.story.withRounds ? `${formatPercent(p.story.firstPassYield)} (${p.story.firstPass} of ${p.story.withRounds})` : '—'),
+         el('td', {}, savingsText(p.savings))]));
+  // Changes that name a video or a product not read here, then the Company row for changes that name none.
+  for (const x of s.byProduct.filter(x => x.slug !== null && !k.products.some(p => p.slug === x.slug))) {
+    rows.push(el('tr', {}, el('th', { scope: 'row' }, productName(x.slug)), stats(x).map(v => el('td', {}, v)), none()));
+  }
+  rows.push(el('tr', {}, el('th', { scope: 'row' }, 'Company (no product)'), stats(of.get(null)).map(v => el('td', {}, v)), none()));
+  return table(['Product', 'Changes', 'Time per change', 'Tokens per change', 'Defects after completion', 'First-pass yield', 'PM savings (estimate)'], rows,
+    'Changes in the period. Defects, first-pass yield and savings are all-time.');
+}
+
+function byKindTable(s) {
+  const rows = [...s.byKind].sort((a, b) => b.changes - a.changes || a.kind.localeCompare(b.kind)).map(x => el('tr', {},
+    el('th', { scope: 'row' }, kindName(x.kind)),
+    [String(x.changes), String(x.runs), String(x.failedRuns), formatMinutes(x.agentMinutes), formatCount(x.tokensTotal), formatCost(x.cost)].map(v => el('td', {}, v))));
+  return table(['Kind of command', 'Changes', 'Runs', 'Failed runs', 'Agent time', 'Tokens', 'Cost equivalent'],
+    rows.length ? rows : [el('tr', {}, el('td', { colspan: 7, class: 'muted', 'data-label': '' }, 'No commands in this period.'))],
+    'Cost at API prices. Runs on your subscription are not billed per token.');
+}
+
+const STATE_WORD = { merged: 'Merged', open: 'Open', abandoned: 'Abandoned' };
+function recentTable(changes) {
+  const recent = [...changes].sort((a, b) => Date.parse(b.created) - Date.parse(a.created) || b.number - a.number).slice(0, 20);
+  const rows = recent.map(c => el('tr', {},
+    el('th', { scope: 'row' }, el('a', { href: `#thread-${c.number}` }, `#${c.number} `, shortTitle(c.title)),
+      el('div', { class: 'muted small' }, new Date(c.created).toLocaleDateString())),
+    el('td', {}, el('span', { class: `pill c-${c.state}` }, STATE_WORD[c.state])),
+    [formatHours(c.hours), String(c.runs), formatCount(c.tokens.total), String(c.failedRuns)].map(v => el('td', {}, v))));
+  return table(['Change', 'State', 'Time to merge', 'Runs', 'Tokens', 'Failed runs'],
+    rows.length ? rows : [el('tr', {}, el('td', { colspan: 6, class: 'muted', 'data-label': '' }, 'No commands in this period.'))]);
+}
+
+function viewKpis() {
+  const d = state.data; if (!d) return needsSetup();
+  const select = el('select', { id: 'kpi-period' }, PERIODS.map(([v, t]) => el('option', { value: v, selected: state.kpiPeriod === v }, t)));
+  const body = el('div', {}, el('p', { class: 'muted pad' }, 'Reading the numbers…'));
+  const draw = k => {
+    const inPeriod = k.changes.filter(c => state.kpiPeriod === 'all' || Date.parse(c.created) >= +sinceOf(state.kpiPeriod));
+    const s = summarise(k.changes, { since: sinceOf(state.kpiPeriod) });
+    body.replaceChildren(...[
+      k.runs.none ? el('div', { class: 'card notice' }, el('h3', {}, 'No run data yet'), el('p', {}, NO_RUNS)) : null,
+      k.runs.skipped ? el('p', { class: 'muted small' }, `${plural(k.runs.skipped, 'run record', 'run records')} could not be read and ${k.runs.skipped === 1 ? 'is' : 'are'} left out.`) : null,
+      kpiTiles(s, k),
+      el('section', { class: 'section' }, el('h2', {}, 'By product'), byProductTable(s, k)),
+      el('section', { class: 'section' }, el('h2', {}, 'By kind of command'), byKindTable(s)),
+      el('section', { class: 'section' }, el('h2', {}, 'Recent changes'),
+        el('p', { class: 'muted small' }, 'The newest commands in the period. Open one to see the conversation and its pull request.'), recentTable(inPeriod))].filter(Boolean));
+  };
+  const show = () => loadKpis().then(draw, e => body.replaceChildren(el('p', { class: 'muted' }, `Could not read the numbers: ${errText(e)}`)));
+  select.addEventListener('change', () => { state.kpiPeriod = select.value; show(); });
+  show();
+  return el('div', {},
+    el('h1', {}, 'KPIs'),
+    el('p', { class: 'muted', style: 'margin:8px 0 16px;max-width:70ch' },
+      'How well the company works: how long a change takes, how many tokens it uses, how often finished work comes back as a bug, and what the project manager saved. A change is one command you sent.'),
+    el('div', { class: 'row' }, el('label', { class: 'inline' }, 'Period', select)),
+    body);
+}
+
+// The Overview's small Performance card: filled once the numbers are read, never holding up the page.
+function performanceCard() {
+  const numbers = el('div', { class: 'perfnums' }, el('p', { class: 'muted small' }, 'Reading the numbers…'));
+  loadKpis().then(k => {
+    const s = summarise(k.changes, { since: sinceOf('30') });
+    const n = (v, label) => el('div', { class: 'kpi' }, el('b', {}, v), el('span', {}, label));
+    numbers.replaceChildren(
+      n(formatHours(s.hoursMedian), s.hoursMedian === null ? 'time per change: no merged changes yet' : 'time per change (median)'),
+      n(formatCount(s.tokensMedian), s.tokensMedian === null ? `tokens per change: ${k.runs.none ? 'no run data yet' : 'no runs yet'}` : 'tokens per change (median)'),
+      n(formatPercent(k.story.defectRate), 'defects after completion'));
+  }, () => numbers.replaceChildren(el('p', { class: 'muted small' }, 'The numbers could not be read. Open KPIs to try again.')));
+  return el('section', { class: 'section' }, el('div', { class: 'card perf' },
+    el('div', { class: 'spread' }, el('h2', {}, 'Performance'), el('a', { href: '#kpis' }, 'All KPIs')),
+    el('p', { class: 'muted small' }, 'Last 30 days. Defects are all-time.'), numbers));
 }
 
 // ---------- Settings ----------
@@ -1358,6 +1553,7 @@ function stepDialog(w, index, insertAt) {
   const kindHelp = el('span', { class: 'help' });
   const loopBox = el('div', { class: 'stack' }, L('Go back to', backTo), L('When?', loopWhen), L('How many times at most?', loopMax, 'The company rule is at most 3 tries; then the Chief of Staff asks you.'));
   const preview = el('p', { class: 'plainstep preview' });
+  const skipNote = el('span', { class: 'help skipnote' });
   const draft = () => {
     const x = { ...s, name: f.name.value.trim() || 'this step', kind: f.kind.value };
     for (const k of ['agents', 'parallel', 'gate', 'workflow', 'run', 'does', 'when', 'reads', 'writes', 'alongside_previous', 'loop']) delete x[k];
@@ -1380,7 +1576,13 @@ function stepDialog(w, index, insertAt) {
     for (const [k, node] of Object.entries(sections)) node.hidden = f.kind.value !== k;
     loopBox.hidden = !hasLoop.checked;
     kindHelp.textContent = KIND_HELP[f.kind.value] || '';
-    preview.textContent = describeStep(draft(), agentsOf(org), w.steps, state.wf.workflows);
+    const x = draft();
+    preview.textContent = describeStep(x, agentsOf(org), w.steps, state.wf.workflows);
+    // skip_rules: the project manager may skip a step with a condition, so steps it never skips keep none.
+    const never = neverSkipped(x, w.id, rules.skip_rules);
+    skipNote.hidden = !never;
+    skipNote.classList.toggle('warn', !!(never && f.when.value.trim()));
+    skipNote.textContent = never ? `The project manager may skip steps that have a condition. This step is never skipped: tests, reviews, audits, compliance, gates and your approvals.${f.when.value.trim() ? ' Leave this empty: the workflows can’t be saved with a condition here.' : ''}` : '';
   };
   openDialog(close => [
     el('h2', {}, editing ? `Edit “${s.name}”` : `Add a step to ${w.name}`),
@@ -1388,7 +1590,7 @@ function stepDialog(w, index, insertAt) {
     el('div', { class: 'card previewbox' }, el('span', { class: 'muted small' }, 'In plain words'), preview),
     L('Step name', f.name), el('label', {}, 'What kind of step is it?', f.kind, kindHelp), ...Object.values(sections),
     L('What happens in this step?', f.does),
-    L('Only do it if… (optional)', f.when, 'A condition in plain words. Leave empty if the step always happens.'), alongsideL,
+    el('label', {}, 'Only do it if… (optional)', f.when, el('span', { class: 'help' }, 'A condition in plain words. Leave empty if the step always happens.'), skipNote), alongsideL,
     L('Needs these documents (optional)', f.reads, 'Paths inside the product folder, separated by commas. A folder ends with /.'),
     L('Produces these documents (optional)', f.writes, 'They show up as what each department delivers on the product pages.'),
     hasLoopL, loopBox,
@@ -1556,7 +1758,7 @@ async function route() {
   const view = $('view');
   if (!state.gh && tab !== 'settings') { view.replaceChildren(needsSetup()); return; }
   if (state.loading && tab !== 'settings') view.replaceChildren(el('p', { class: 'muted pad' }, 'Loading the company…'));
-  const views = { overview: viewOverview, organisation: viewOrganisation, workflows: viewWorkflows, projects: viewProjects, team: viewTeam, settings: viewSettings };
+  const views = { overview: viewOverview, organisation: viewOrganisation, workflows: viewWorkflows, projects: viewProjects, team: viewTeam, kpis: viewKpis, settings: viewSettings };
   const node = hash.startsWith('thread-') ? await viewThread(Number(hash.slice(7)))
     : hash.startsWith('product-') ? viewProduct(decodeURIComponent(hash.slice(8)))
     : hash.startsWith('video-') ? viewVideo(decodeURIComponent(hash.slice(6)))

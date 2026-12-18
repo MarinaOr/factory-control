@@ -99,6 +99,20 @@ export class GitHub {
     catch (e) { if (e.status === 404) await this.post('/labels', { name, color, description }); else throw e; }
   }
 
+  // Up to max items of a list, newest first, 100 per page (url already has a query string).
+  async pages(url, max = 300) {
+    const all = [];
+    for (let page = 1; all.length < max; page++) {
+      const batch = await this.get(`${url}&per_page=100&page=${page}`);
+      all.push(...batch);
+      if (batch.length < 100) break;
+    }
+    return all.slice(0, max);
+  }
+  // For the KPIs: every command (open and closed) and the closed pull requests, up to 300 of each.
+  allIssues(label) { return this.pages(`/issues?labels=${encodeURIComponent(label)}&state=all&sort=created&direction=desc`); }
+  closedPulls() { return this.pages('/pulls?state=closed&sort=created&direction=desc'); }
+
   pulls() { return this.get('/pulls?state=open&per_page=50'); }
   pull(n) { return this.get(`/pulls/${n}`); }
   merge(n, sha) { return this.put(`/pulls/${n}/merge`, { merge_method: 'merge', sha }); }

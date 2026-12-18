@@ -23,7 +23,7 @@ label.check input{width:22px;min-height:22px}
 .bar .brand{font:600 20px Spectral,Georgia,serif;color:var(--bg);text-decoration:none;margin-right:auto}
 .bar .ghost{color:var(--bg);border-color:color-mix(in srgb,var(--bg) 35%,transparent)}
 .sync{font-size:13px;opacity:.8;text-align:right}
-.tabs{position:fixed;bottom:0;left:0;right:0;z-index:5;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));background:var(--bg);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom,0px)}
+.tabs{position:fixed;bottom:0;left:0;right:0;z-index:5;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));background:var(--bg);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom,0px)}
 .tabs a{display:flex;align-items:center;justify-content:center;min-height:56px;font-size:13px;font-weight:600;color:var(--mute);text-decoration:none;text-align:center;border-top:3px solid transparent}
 .tabs a[aria-current=page]{color:var(--acc);border-top-color:var(--acc)}
 .tabs .long{display:none}
@@ -220,3 +220,35 @@ a.bcard .tstate{justify-self:start}
 .help{font-size:13px;color:var(--mute)}
 details.guide summary{cursor:pointer}
 details.guide{margin-bottom:14px}
+/* KPIs */
+.tiles{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));margin-top:16px}
+.tile{border:1px solid var(--line);border-top:3px solid var(--ink);padding:14px;display:grid;gap:6px;align-content:start}
+.tile h3{font:600 15px/1.3 Inter,system-ui,sans-serif}
+.tile .value{font:500 clamp(30px,4vw,40px)/1 Spectral,Georgia,serif}
+.tile .sub{overflow-wrap:anywhere}
+.card.notice{border-left:4px solid var(--acc);margin-top:16px}
+label.inline{display:flex;align-items:center;gap:10px;color:var(--ink)}
+label.inline select{width:auto}
+.tablewrap{overflow-x:auto}
+table.kpitable{border-collapse:collapse;width:100%;font-size:15px}
+table.kpitable caption{caption-side:bottom;text-align:left;font-size:13px;color:var(--mute);padding-top:8px}
+table.kpitable th,table.kpitable td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+table.kpitable thead th{font-size:13px;color:var(--mute);font-weight:600;border-bottom:2px solid var(--ink)}
+table.kpitable tbody th{font-weight:500;min-width:12ch}
+table.kpitable td{font-variant-numeric:tabular-nums}
+.pill.c-merged{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.pill.c-abandoned{color:var(--mute)}
+.card.perf .perfnums{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.card.perf .kpi b{font-size:clamp(26px,3.4vw,34px)}
+.help.skipnote.warn{color:var(--bad);font-weight:600}
+@media(max-width:519px){.tabs a{font-size:12px;letter-spacing:-.01em;padding:0 1px}}
+@media(max-width:640px){
+table.kpitable,table.kpitable tbody,table.kpitable tr,table.kpitable caption{display:block}
+table.kpitable thead{display:none}
+table.kpitable tr{padding:10px 0;border-bottom:1px solid var(--line)}
+table.kpitable tbody th{display:block;border:0;padding:0 0 4px}
+table.kpitable td{display:flex;justify-content:space-between;gap:12px;border:0;padding:2px 0;text-align:right}
+table.kpitable td::before{content:attr(data-label);color:var(--mute);font-size:13px;text-align:left}
+table.kpitable td[colspan]{display:block;text-align:left}
+table.kpitable td[colspan]::before{display:block}
+}

@@ -1,7 +1,7 @@
 // Caches the app's own files so it opens offline and installs as an app.
 // Never caches GitHub API responses: company data always comes fresh from GitHub, and the token never touches the cache.
-const CACHE = 'factory-control-v6';
-const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/github.js', 'js/model.js', 'js/markdown.js', 'js/progress.js', 'manifest.webmanifest',
+const CACHE = 'factory-control-v7';
+const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/github.js', 'js/model.js', 'js/markdown.js', 'js/progress.js', 'js/kpi.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png'];
 
 self.addEventListener('install', e => {

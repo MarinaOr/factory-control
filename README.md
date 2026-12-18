@@ -36,6 +36,26 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
 - **Ask Claude**: describe a change to teams, roles, interactions or workflows in plain words (Organisation, Workflows or Team). The Chief of Staff makes it with Factory's `/change-setup` skill, keeps the company rules, and opens a pull request for you to merge.
 - **Documents, readable**: open a product to see its requirements at a glance (the PRD's summary and every story with its acceptance criteria) and every document the team wrote, grouped as requirements, market, design and architecture, quality, and status and decisions, each rendered as a page rather than Markdown. Main documents that are still the template say "Not written yet". Videos show their brief, script and storyboard; Projects → Company documents shows proposals, growth and finance reports and the playbooks. Documents are read from the branch where the team is working.
 - **Team**: send a command to the Chief of Staff and answer its questions in a thread.
+- **KPIs**: how well the company works, for the last 30 days (default), the last 90 days or all time. A *change* is one
+  command you sent (one `factory-command` issue). The numbers follow the definitions in Factory's `docs/process.md`
+  ("KPIs"):
+  - **Time per change**: from sending the command to merging its pull request (the one on the team's
+    `claude/issue-<n>-…` branch); median, with the average. **Agent time per change**: how long the agents worked on it.
+  - **Tokens per change**: all four kinds together (input, output, cache read, cache write), with the total and the
+    cost equivalent at API prices. Runs on your subscription are not billed per token.
+  - **Defects after completion**: bug stories found after a story was done, per done story. **First-pass yield**: done
+    stories built in one round. Both are all-time, from the story files.
+  - **PM savings**: what the project manager estimates it saved by skipping or shrinking optional work, from each
+    product's `docs/resources.md`. Estimates, all-time.
+  - Tables by product (with a Company row for commands that name no product) and by kind of command, and the 20 most
+    recent changes, each linking to its conversation and pull request. The Overview's **Performance** card shows time
+    per change, tokens per change and the defect rate for the last 30 days.
+  - Time, runs and tokens come from `metrics/runs.jsonl` on Factory's `factory-metrics` branch, written after each
+    command run on GitHub (sessions you start by hand are not counted). Until Factory records runs there, the screen
+    says "No run data yet". The numbers are read only when you open KPIs or the Overview, and again after *Refresh*.
+- **Rules the project manager keeps**: when Factory's `workflow-rules.json` has `skip_rules`, a step the project manager
+  may never skip (tests, reviews, audits, compliance, gates and your approvals) can't get a condition in the step
+  editor, which says why.
 
 The app contains **no data and no keys**. It talks straight from your device to the GitHub API with a token that stays on
 your device. Your company lives in your private Factory repository. The team runs on GitHub Actions with your Claude
@@ -88,6 +108,7 @@ repositories get 2,000 free minutes a month on GitHub Free. The app itself is ho
 | New product or video | renders `templates/app` or `templates/video` into `apps/<slug>` or `studio/<slug>` on `main`, and can start discovery |
 | Approve a gate, *Next step*, answer a question, any command | opens an issue labelled `factory-command`; the `factory-command` workflow runs the Chief of Staff |
 | Reply in a thread | an issue comment starting with `@claude` |
+| Open KPIs | reads only: `metrics/runs.jsonl` on `factory-metrics`, the commands, closed pull requests, stories and resource plans |
 | Merge | merges the pull request (after checking it has no conflicts) |
 
 After direct edits on `main`, Factory's `factory-refresh` workflow regenerates the company dashboard.
@@ -107,6 +128,8 @@ FACTORY_DIR=../factory node tests/e2e.mjs  # browser test against a fake GitHub 
 - `js/markdown.js`: the document renderer and its link policy.
 - `js/model.js`: parsing and rules, with no network and no DOM. It mirrors `scripts/company-dashboard.py` and
   `scripts/workflows.py` (`validate`) in Factory, so keep them in step.
+- `js/kpi.js`: the KPIs from the run records, commands, pull requests, stories and resource plans (no network, no DOM).
+  It mirrors `scripts/run-metrics.py` (`parse_title`) and `docs/process.md` ("KPIs") in Factory.
 - `js/github.js`: a small client for the GitHub REST API.
 - `js/app.js`: the views.
 - `sw.js`: caches only the app's own files.
