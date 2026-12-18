@@ -7,7 +7,8 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
   product, saying how many block the team), a backlog to approve in Plan, the product to try in internal alpha (until
   the alpha log has a dated session), testers to invite in external testing, a video's brief or script to approve once
   it is written, a final cut to approve or a video to post, proposals to decide, and conversations where the team
-  replied last and waits for you. Every product or video marked "Needs you" is in it.
+  replied last and waits for you (not while its run is still working). In external testing, inviting testers counts
+  as done once the status Log, after the G4 approval, says the testers were invited. Every product or video marked "Needs you" is in it.
 - **Organisation**: every department and agent. Switch them on or off (silenced agents can't run), edit roles, move or remove staff, and add agents or departments. All changes are saved together as one commit.
 - **Workflows**: how the company works.
   - An architecture view: you, GitHub and the team, with live numbers.
@@ -28,7 +29,8 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
     silenced shows "Silenced: …" and, on the board, sits in your column as blocked: only you can bring them back.
   - **Answer questions in the app**: "Now" lists the product's open questions with the team's options. Press
     *Answer…*, write your answer and *Send*: it goes to the Chief of Staff as a command, who records it in
-    `decisions.md` and continues. The app never edits the documents itself.
+    `decisions.md` and continues. The app never edits the documents itself. A question with its answer sent shows
+    "Answer sent (#n)" and no longer counts as waiting for you.
 - **Board by department** (Projects → Board): every task in progress across all products and videos, one column per department and one for you, with a filter per product.
 - **Projects**: products grouped by type, read from every working branch so you also see products still in progress, plus videos. You can create a new product or video from the company templates.
 - **Ask Claude**: describe a change to teams, roles, interactions or workflows in plain words (Organisation, Workflows or Team). The Chief of Staff makes it with Factory's `/change-setup` skill, keeps the company rules, and opens a pull request for you to merge.

@@ -187,7 +187,7 @@ ul.tasks{list-style:none;margin:0;padding:0;display:grid;gap:8px}
 .tstate.t-doing{background:var(--acc);color:var(--on);border-color:var(--acc)}
 .tstate.t-waiting{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .tstate.t-blocked,.pill.warn{color:var(--bad);border-color:var(--bad);background:var(--bg)}
-.card.dept.s-missing{border-left:4px solid var(--bad)}
+.card.dept.s-missing,.card.dept.s-blocked{border-left:4px solid var(--bad)}
 .questions{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}
 .questions h3{font-size:17px}
 .questions ul{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:10px}

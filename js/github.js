@@ -88,6 +88,8 @@ export class GitHub {
   issues(label, state = 'all') { return this.get(`/issues?labels=${encodeURIComponent(label)}&state=${state}&per_page=50&sort=updated`); }
   issue(n) { return this.get(`/issues/${n}`); }
   comments(n) { return this.get(`/issues/${n}/comments?per_page=100`); }
+  // The latest comment of an issue with count comments (GitHub lists them oldest first).
+  async lastComment(n, count) { return (await this.get(`/issues/${n}/comments?per_page=1&page=${count}`))[0] || null; }
   createIssue(title, body, labels) { return this.post('/issues', { title, body, labels }); }
   comment(n, body) { return this.post(`/issues/${n}/comments`, { body }); }
   closeIssue(n) { return this.patch(`/issues/${n}`, { state: 'closed' }); }

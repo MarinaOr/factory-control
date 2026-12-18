@@ -2,7 +2,7 @@
 // which tasks, and what each department needs (inputs) and delivers (outputs). Worked out from company/workflows.json
 // (who does each step and what it reads and writes) and from the files the team has written. No network, no DOM.
 
-import { agentsOf, pendingApproval } from './model.js';
+import { agentsOf, pendingApproval, testersInvited } from './model.js';
 import { summaryOf } from './markdown.js';
 
 export const STAGE_WORKFLOW = {
@@ -67,16 +67,17 @@ function wrote(path, docs) {
 
 // Where each step of the stage's workflow stands: done, active, upcoming, or optional (a step with a condition that
 // hasn't started). The active step is the first whose outputs aren't written yet; at an awaiting-G stage it is the gate.
-// The CEO's steps are never guessed done: a step that reads the open questions is done when none are left, any other
-// when the file it writes is written. Until then it is the active step (once the steps before it are done) and the
+// The CEO's steps are never guessed done: a step that reads the open questions is done when none are left, inviting
+// the testers when status.md's Log says so (testersInvited), any other when the file it writes is written. Until then it is the active step (once the steps before it are done) and the
 // steps after it wait. A Chief of Staff step has no evidence of its own: it is done once a later step is reached.
-export function stepStates(workflow, docs, stage, { questions = [] } = {}) {
+export function stepStates(workflow, docs, stage, { questions = [], invited = false } = {}) {
   const steps = workflow?.steps || [];
   const complete = steps.map(s => {
     const outs = (s.writes || []).map(p => wrote(p, docs)).filter(x => x !== null);
     if (s.kind === 'agents') return outs.length ? outs.every(Boolean) : null;
     if (s.kind !== 'ceo') return null;
     if ((s.reads || []).includes('docs/open-questions.md')) return !questions.length;
+    if (workflow.id === 'external-testing' && s.id === 'invite') return invited;
     return outs.length > 0 && outs.every(Boolean);
   });
   let active = -1;
@@ -129,7 +130,7 @@ function byDepartment(ids, agents) {
 
 /**
  * Tasks for one product. Input:
- *   product: { slug, name, stage, currentStory, round }
+ *   product: { slug, name, stage, currentStory, round, gates, log }  (gates and log as parseStatus reads them)
  *   docs: Map rel → { written }   (the product's documents, relative to apps/<slug>/)
  *   stories: [{ id, title, status }]
  *   questions: [{ id, blocking, title }]  (open questions)
@@ -174,7 +175,7 @@ export function productTasks({ product, docs, stories = [], questions = [], work
     if (!stories.length) add({ dept: CHIEF.id, deptName: CHIEF.name, what: 'No stories yet: the plan has to come first', state: 'next' });
     steps = (bs?.steps || []).map(step => ({ step, state: 'upcoming', complete: null }));
   } else if (workflow) {
-    steps = stepStates(workflow, docs, product.stage, { questions });
+    steps = stepStates(workflow, docs, product.stage, { questions, invited: testersInvited(product) });
     for (const { step, state } of steps) {
       const st = TASK_STATE[state];
       if (step.kind === 'agents') {
@@ -218,9 +219,10 @@ export function nowLine(product, tasks) {
 }
 
 // Each department's part in a product, across every product workflow: the documents it needs and delivers (with whether
-// each is written), what it's doing now, and its state: working, next, missing (a document it owed at an earlier stage
-// is not written), done so far, later (not involved yet) or silenced. A document only a conditional step writes (one
-// with `when`, such as the compliance review) is never owed: the app can't tell whether the condition held.
+// each is written), what it's doing now, and its state: working, blocked (its current work waits on silenced staff),
+// next, missing (a document it owed at an earlier stage is not written), done so far, later (not involved yet) or
+// silenced. A document only a conditional step writes (one with `when`, such as the compliance review) is never owed:
+// the app can't tell whether the condition held.
 export function departmentParts({ product, docs, tasks, workflows, org }) {
   const agents = agentsOf(org);
   const byId = new Map((workflows?.workflows || []).map(w => [w.id, w]));
@@ -257,10 +259,11 @@ export function departmentParts({ product, docs, tasks, workflows, org }) {
     const has = s => part.tasks.some(t => t.state === s);
     const earlier = outputs.some(o => o.at < past && o.written !== false) || has('done');
     const missing = outputs.filter(o => o.due < past && o.written === false).map(o => o.path);
-    const state = !part.active ? 'silenced' : has('doing') ? 'working' : has('next') ? 'next' : missing.length ? 'missing' : earlier ? 'done so far' : 'later';
+    const state = !part.active ? 'silenced' : has('doing') ? 'working' : has('blocked') ? 'blocked'
+      : has('next') ? 'next' : missing.length ? 'missing' : earlier ? 'done so far' : 'later';
     out.push({ dept: part.dept, deptName: part.deptName, state, tasks: part.tasks, outputs, inputs, missing });
   }
-  const order = { working: 0, next: 1, missing: 2, 'done so far': 3, later: 4, silenced: 5 };
+  const order = { working: 0, blocked: 1, next: 2, missing: 3, 'done so far': 4, later: 5, silenced: 6 };
   return out.sort((a, b) => order[a.state] - order[b.state]);
 }
 

@@ -45,7 +45,7 @@ export function parseStatus(text) {
     stage, gates, approvals: ceoApprovals(text), title, lastDate: dates.at(-1) || '',
     ring: field(text, 'Release ring'), owner: field(text, 'Owner session'), branch: field(text, 'Branch'),
     idea: field(text, 'Idea'), platform: known(field(text, 'Platform')), product: known(field(text, 'Product')),
-    ...currentStory(text), lastLog: lastLogEntry(text)
+    ...currentStory(text), ...logOf(text)
   };
 }
 
@@ -64,12 +64,18 @@ function currentStory(text) {
   const round = /build round:\s*(\d+)\s*\/\s*(\d+)/i.exec(sec);
   return { currentStory: id, round: id && round ? { n: +round[1], max: +round[2] } : null };
 }
-// The last line of "## Log": "- 2026-12-16 — G1 approved." → { date, text }.
-function lastLogEntry(text) {
+// The lines of "## Log": "- 2026-12-16 — G1 approved." → { date, text }, and the last of them.
+function logOf(text) {
   const sec = (/^##\s+Log\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/m.exec(text) || [])[1] || '';
-  const lines = [...sec.matchAll(/^\s*[-*]\s+(\d{4}-\d{2}-\d{2})\s*[—–-]+\s*(.+?)\s*$/gm)];
-  const last = lines.at(-1);
-  return last ? { date: last[1], text: last[2] } : null;
+  const log = [...sec.matchAll(/^\s*[-*]\s+(\d{4}-\d{2}-\d{2})\s*[—–-]+\s*(.+?)\s*$/gm)].map(([, date, what]) => ({ date, text: what }));
+  return { log, lastLog: log.at(-1) || null };
+}
+
+// External testing starts with the CEO inviting the testers. The evidence is a status.md Log entry about inviting
+// testers, dated on or after the G4 approval. status: what parseStatus returns.
+export function testersInvited(status) {
+  const g4 = (status.gates || []).find(g => g.gate === 'G4' && g.status === 'approved' && g.date);
+  return Boolean(g4) && (status.log || []).some(e => e.date >= g4.date && /\binvit/i.test(e.text) && /\btesters?\b/i.test(e.text));
 }
 
 // Open questions in open-questions.md (or a video's status.md): "## Q-007 [blocking] Who can delete a shared list?",
@@ -200,40 +206,51 @@ export function pendingApproval(video) {
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
+// The command that answers question q of a product, and the open one already sent, if any.
+export const answerTitle = (slug, q) => `[factory] Answer ${q.id} for ${slug}`;
+export const answerSent = (commands, slug, q) => commands.find(i => i.state === 'open' && i.title === answerTitle(slug, q));
+
+// Does an open command wait for the CEO? Yes when the latest comment is someone else's, unless it is the GitHub action's
+// "Claude Code is working…" comment: the Chief of Staff's run is still going.
+const RUN_IN_PROGRESS = /^\W*Claude Code is working\b/i;
+const awaitsReply = (i, login) => i.state === 'open' && Boolean(i.lastComment) &&
+  i.lastComment.user?.login !== (login || i.user?.login) && !RUN_IN_PROGRESS.test(i.lastComment.body || '');
+
 // Everything that waits for the CEO, in one list. products[i] also carries what load() reads from its live branch:
 // questions (its open questions), backlogWritten and alphaLogWritten. commands: the factory-command issues, each with
-// its lastComment; login: the CEO's GitHub login (an issue's author when unknown: the app opens them for the CEO).
+// its latest comment as lastComment; login: the CEO's GitHub login (an issue's author when unknown: the app opens them
+// for the CEO). A question whose answer is already sent is not asked again.
 export function waitingItems(products, videos, proposals, { commands = [], login = '' } = {}) {
   const product = (kind, p, text) => ({ kind, product: p, href: `#product-${encodeURIComponent(p.slug)}`, text });
   const video = (kind, v, text) => ({ kind, video: v, href: `#video-${encodeURIComponent(v.slug)}`, text });
+  const unanswered = p => (p.questions || []).filter(q => !answerSent(commands, p.slug, q));
   const asked = p => {
-    const blocking = p.questions.filter(q => q.blocking).length;
-    return `Answer ${plural(p.questions.length, 'question')} for ${p.name}${blocking ? ` (${blocking} blocking)` : ''}`;
+    const open = unanswered(p), blocking = open.filter(q => q.blocking).length;
+    return `Answer ${plural(open.length, 'question')} for ${p.name}${blocking ? ` (${blocking} blocking)` : ''}`;
   };
-  const theirs = i => i.state === 'open' && i.lastComment && i.lastComment.user?.login !== (login || i.user?.login);
   return [
     ...products.filter(p => waitingGate(p.stage)).map(p => ({ kind: 'gate', product: p, text: `${p.name}: approve gate ${waitingGate(p.stage)}` })),
-    ...products.filter(p => p.questions?.length).map(p => product('questions', p, asked(p))),
+    ...products.filter(p => unanswered(p).length).map(p => product('questions', p, asked(p))),
     ...products.filter(p => p.stage === 'plan' && p.backlogWritten).map(p => product('backlog', p, `Approve the backlog for ${p.name}`)),
     ...products.filter(p => p.stage === 'internal-alpha' && !p.alphaLogWritten).map(p => product('alpha', p, `Try ${p.name} and note it in the alpha log`)),
-    ...products.filter(p => p.stage === 'external-testing').map(p => product('testers', p, `Invite testers for ${p.name}`)),
+    ...products.filter(p => p.stage === 'external-testing' && !testersInvited(p)).map(p => product('testers', p, `Invite testers for ${p.name}`)),
     ...videos.filter(v => v.stage === 'awaiting-approval').map(v => ({ kind: 'video', video: v, text: `Video ${v.title}: approve the final cut` })),
     ...videos.filter(v => pendingApproval(v)).map(v => video('video-step', v, `Video ${v.title}: approve the ${pendingApproval(v)}`)),
     ...videos.filter(v => v.stage === 'approved').map(v => video('post', v, `Video ${v.title}: post it (only you post)`)),
     ...proposals.filter(p => p.status === 'pending').map(p => ({ kind: 'proposal', proposal: p, text: `${p.id} (${p.department}): ${p.title}` })),
-    ...commands.filter(theirs).map(i => ({ kind: 'reply', issue: i, href: `#thread-${i.number}`, text: `Reply to the team: ${i.title.replace(/^\[factory\]\s*/, '')}` }))
+    ...commands.filter(i => awaitsReply(i, login)).map(i => ({ kind: 'reply', issue: i, href: `#thread-${i.number}`, text: `Reply to the team: ${i.title.replace(/^\[factory\]\s*/, '')}` }))
   ];
 }
 
 const quote = text => String(text).trim().split('\n').map(l => `> ${l}`.trimEnd()).join('\n');
 
 // The CEO answers one open question in the app: a command for the Chief of Staff, who records it and goes on.
-export const answerTitle = (slug, q) => `[factory] Answer ${q.id} for ${slug}`;
+// The team's question is quoted, so only the CEO's answer reads as the CEO speaking.
 export function answerRequest(slug, q, answer) {
   return [
     `I, the CEO, answer ${q.id} for product \`${slug}\`.`, '',
-    `Question: ${q.title}`, '',
-    'My answer:', '', quote(answer), '',
+    'The team asked:', '', quote([q.title, q.details].filter(Boolean).join('\n\n')), '',
+    'My answer:', '', String(answer).trim(), '',
     `Chief of Staff: move ${q.id} from open-questions.md to decisions.md as one line, then continue with the product's next step.`
   ].join('\n');
 }

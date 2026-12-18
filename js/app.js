@@ -4,7 +4,7 @@ import {
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
-  answerTitle, answerRequest, andList
+  answerTitle, answerSent, answerRequest, andList
 } from './model.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
@@ -144,7 +144,7 @@ async function load() {
   });
   // The last comment of each open command, to tell whether the team is waiting for the CEO's reply.
   const openCommands = commands.filter(i => !i.pull_request && i.state === 'open');
-  await pool(openCommands, 4, async i => { i.lastComment = i.comments ? (await gh.comments(i.number).catch(() => [])).at(-1) || null : null; });
+  await pool(openCommands, 4, async i => { i.lastComment = i.comments ? await gh.lastComment(i.number, i.comments).catch(() => null) : null; });
   const proposals = parseProposals(proposalsFile.text);
   const data = {
     org: JSON.parse(orgFile.text), orgSha: orgFile.sha, proposalsText: proposalsFile.text, proposalsSha: proposalsFile.sha,
@@ -153,10 +153,12 @@ async function load() {
     workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null
   };
   data.stage = companyStage(data.products);
-  data.waiting = waitingItems(data.products, data.videos, proposals, { commands: data.commands, login: state.cfg.login });
+  data.waiting = waitingOf(data);
   sync.textContent = `Updated ${data.loadedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   return data;
 }
+
+const waitingOf = d => waitingItems(d.products, d.videos, d.proposals, { commands: d.commands, login: state.cfg.login });
 
 async function refresh(force = false) {
   if (!state.gh) { route(); return; }
@@ -188,7 +190,7 @@ async function postCommand(title, body) {
   await state.gh.ensureLabel(COMMAND_LABEL, '1d2bd8', 'A command from the CEO to the team (Factory Control)');
   const issue = await state.gh.createIssue(title, `${body}\n\n_Sent from Factory Control by the CEO on ${today()}._`, [COMMAND_LABEL]);
   toast(`Sent to the team as #${issue.number}. The Chief of Staff starts in a minute.`);
-  state.data?.commands.unshift(issue);
+  if (state.data) { state.data.commands.unshift(issue); state.data.waiting = waitingOf(state.data); }
   return issue;
 }
 const sendCommand = (title, body, button) => busy(button, () => postCommand(title, body));
@@ -620,7 +622,9 @@ function activityFor(p) {
       .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
     const oq = files.find(([path]) => path === `${base}docs/open-questions.md`);
     const questions = oq ? openQuestions(await readBlob(oq[1])) : [];
-    const args = { product: p, docs, stories, questions, workflows: state.data.workflows, org: state.data.org };
+    // A question whose answer is already sent no longer waits for the CEO (it stays listed, marked sent).
+    const unanswered = questions.filter(q => !answerSent(state.data.commands, p.slug, q));
+    const args = { product: p, docs, stories, questions: unanswered, workflows: state.data.workflows, org: state.data.org };
     const result = productTasks(args);
     return { ...result, docs, stories, questions, parts: departmentParts({ ...args, tasks: result.tasks }) };
   })();
@@ -630,7 +634,7 @@ function activityFor(p) {
 }
 
 const STATE_LABEL = { doing: 'Doing', waiting: 'Waiting for you', blocked: 'Blocked', next: 'Next', 'if needed': 'If needed', done: 'Done', skipped: 'Skipped' };
-const DEPT_STATE = { working: 'Working on it', next: 'Up next', 'done so far': 'Done so far', later: 'Later', silenced: 'Silenced' };
+const DEPT_STATE = { working: 'Working on it', blocked: 'Blocked: staff silenced', next: 'Up next', 'done so far': 'Done so far', later: 'Later', silenced: 'Silenced' };
 // A document's short name: "ux.md", or "adr/" for a folder.
 const shortName = path => `${path.split('/').filter(Boolean).pop()}${path.endsWith('/') ? '/' : ''}`;
 const silencedNames = t => andList(t.who.map(w => w.title));
@@ -652,8 +656,15 @@ function nowCard(p, a) {
       el('h3', {}, `The team asks you (${a.questions.length})`),
       el('ul', {}, a.questions.map(q => el('li', {},
         el('div', {}, el('b', {}, `${q.id} `), q.blocking ? el('span', { class: 'pill acc' }, 'Blocking') : null, ' ', q.title),
-        el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, 'Answer…'))))) : null
+        answerControl(p, q))))) : null
   ];
+}
+
+// "Answer…", or a link to the answer already sent (so a question is not answered twice by two parallel runs).
+function answerControl(p, q) {
+  const sent = answerSent(state.data.commands, p.slug, q);
+  if (sent) return el('a', { href: `#thread-${sent.number}` }, `Answer sent (#${sent.number})`);
+  return el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, 'Answer…');
 }
 
 // Answer one open question: sent to the Chief of Staff as a command, who records it in decisions.md and continues.
@@ -668,7 +679,10 @@ function answerDialog(p, q) {
     el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
       el('button', { type: 'button', onclick: async e => {
         if (!text.value.trim()) { toast('Write your answer first.', true); return; }
-        if (await sendCommand(answerTitle(p.slug, q), answerRequest(p.slug, q, text.value), e.currentTarget)) close();
+        if (!await sendCommand(answerTitle(p.slug, q), answerRequest(p.slug, q, text.value), e.currentTarget)) return;
+        close();
+        state.activity.delete(p.slug); // its tasks change: the question no longer waits for you
+        route();
       } }, 'Send'))
   ]);
 }
