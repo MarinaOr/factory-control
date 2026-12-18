@@ -7,6 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { extname, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { runsJsonl } from './runs-fixture.mjs';
+import { kpiData, XSS_TITLE } from './kpi-data.mjs';
 // Playwright comes from the machine (global install) or node_modules; ES imports can't see a global one, require can.
 const { chromium, devices } = createRequire(import.meta.url)('playwright');
 
@@ -67,6 +69,15 @@ branchFrom('main', 'main', { ...product('tidy-tasks', 'A shared to-do list for s
       .replace('| 0–2 s | | | |', '| 0–2 s | A full bin | Who took the bins out? | One list for the whole flat |') }),
   'company/proposals.md': textAt('main', 'company/proposals.md').trimEnd() + '\n\n## P-001 · finance · Keep CI on the free tier\n- Status: pending\n- Proposed by: finance-controller · 2026-12-12\n- Proposal: stay within 2,000 free minutes\n- Decision: _CEO, YYYY-MM-DD, and any conditions_\n' }, 'seed products');
 { const s = textAt('main', 'studio/launch-teaser/status.md').replace('- **Stage:** brief', '- **Stage:** awaiting-approval'); branchFrom('main', 'main', { 'studio/launch-teaser/status.md': s }, 'video'); }
+// KPI-5-2: the project manager's resource plan (Tidy Tasks: 20,000 tokens and 20 minutes saved; Budget Buddy: 5,000 and 10).
+const decisions = (text, rows) => summary(text, 'Small stories, so the optional reviews are skipped.').replace(/(\| Date \| Step skipped or shrunk[^\n]*\n\|[-| ]+\|\n)/, `$1${rows}`);
+// Budget Buddy (main, before any branch copies it): one done feature, a bug found after it (a defect after completion), and a bug no done story covers.
+if (filesAt('main').has('apps/budget-buddy/docs/resources.md')) {
+  branchFrom('main', 'main', { 'apps/budget-buddy/docs/resources.md': decisions(textAt('main', 'apps/budget-buddy/docs/resources.md'), '| 2026-12-14 | Market deep-dive shrunk to the Summary | A CLI for two users | 5000 | 10 |\n'),
+    'apps/budget-buddy/docs/stories/STORY-001.md': '# STORY-001: Split a bill\n\n- **Status:** done\n- **Type:** feature\n- **Size:** S\n- **Build rounds:** 1\n',
+    'apps/budget-buddy/docs/stories/STORY-002.md': '# STORY-002: Fix rounding\n\n- **Status:** done\n- **Type:** bug\n- **Found after:** STORY-001 (done)\n- **Found in:** build\n- **Size:** S\n- **Build rounds:** 2\n',
+    'apps/budget-buddy/docs/stories/STORY-003.md': '# STORY-003: Fix the help text\n\n- **Status:** done\n- **Type:** bug\n- **Found after:** none\n- **Size:** S\n- **Build rounds:** 1\n' }, 'budget buddy stories');
+}
 branchFrom('main', 'claude/kind-ritchie', product('tidy-tasks', 'A shared to-do list for small households', 'plan', 'mobile app', ['done', 'ready', 'draft']), 'tidy-tasks plan');
 // The live Tidy Tasks copy has a written PRD, backlog and stories, as the product owner and project manager would leave them.
 // Its ux.md and architecture.md are still the templates (a process breach the cockpit must show).
@@ -78,8 +89,22 @@ branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', {
     '\n\n## Q-001 [blocking] Should the alpha include reminders?\n(a) yes (b) no. Recommendation: (b).\n',
   'apps/tidy-tasks/docs/backlog.md': textAt('claude/kind-ritchie', 'apps/tidy-tasks/docs/backlog.md').replace('|---|---|---|---|---|---|\n',
     '|---|---|---|---|---|---|\n| 1 | STORY-001 Add a task | S | done | ok | ok |\n| 2 | STORY-002 Share the list | M | ready | | |\n| 3 | STORY-003 Due dates | S | draft | | |\n'),
-  'apps/tidy-tasks/docs/stories/STORY-001.md': '# STORY-001: Add a task\n\n- **Status:** done\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty list, when I add "Buy milk", then it is listed with today\'s date.\n- **AC-001-2:** Given a task, when I set a due date, then it is saved.\n'
+  'apps/tidy-tasks/docs/stories/STORY-001.md': '# STORY-001: Add a task\n\n- **Status:** done\n- **Size:** S\n- **Covers:** FR-1\n- **Build rounds:** 1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty list, when I add "Buy milk", then it is listed with today\'s date.\n- **AC-001-2:** Given a task, when I set a due date, then it is saved.\n'
 }, 'tidy-tasks prd');
+const RESOURCES = 'apps/tidy-tasks/docs/resources.md';
+if (filesAt('claude/kind-ritchie').has(RESOURCES)) {
+  branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', { [RESOURCES]: decisions(textAt('claude/kind-ritchie', RESOURCES),
+    '| 2026-12-12 | Scope review skipped | 3 stories only | 12,000 | 15 |\n| 2026-12-13 | Re-plan round shrunk | Small change | 8 000 | 5 |\n| 2026-12-14 | Market deep-dive shrunk | Known market | n/a | – |\n'),
+    'apps/tidy-tasks/docs/stories/STORY-002.md': '# STORY-002: Share the list\n\n- **Status:** ready\n- **Type:** feature\n- **Size:** M\n' }, 'resource plan');
+}
+// KPI-5-2: runs.jsonl on the factory-metrics branch (no history in common with main), made by Factory's run-metrics.py.
+// Over 1 MB (blank lines pad it), so the contents API can't send it: the app must read it through the tree and blob.
+const KPI = kpiData(Date.now());
+const RUNS_PATH = 'metrics/runs.jsonl';
+const runsText = runsJsonl(KPI.runSpecs) + 'not json\n{"schema":2,"issue_number":201}\n' + '\n'.repeat(1_050_000);
+const putMetrics = () => refs.set('factory-metrics', putCommit(putTree(new Map([[RUNS_PATH, putBlob(runsText)]])), [], 'chore(metrics): record a factory-command run'));
+putMetrics();
+const runsBlob = putBlob(runsText);
 branchFrom('main', 'app/recipe-planner', product('recipe-planner', 'Plan weekly meals from what is in the fridge', 'awaiting-G1', 'web app'), 'recipe');
 branchFrom('main', 'feature/ignored', { 'apps/ghost/docs/status.md': '- **Stage:** build\n' }, 'not scanned');
 
@@ -89,12 +114,25 @@ issues.push({ number: 3, title: '[factory] Next step for tidy-tasks', body: 'Run
   user: { login: 'ceo' }, comments: 1, created_at: '2026-12-15T09:00:00Z', updated_at: '2026-12-15T09:20:00Z', html_url: 'https://github.com/o/Factory/issues/3' });
 comments.set(3, [{ user: { login: 'claude[bot]' }, body: 'Question 1: should the alpha include reminders? (a) yes (b) no. Recommendation: (b).', updated_at: '2026-12-15T09:20:00Z' }]);
 labels.add('factory-command');
+// KPI-2-2: 105 old, closed commands and 105 closed pull requests come first, so the KPI changes are on page 2.
+for (let k = 0; k < 105; k++) {
+  issues.push({ number: 400 + k, title: '[factory] Company status report', body: 'Old.', state: 'closed', labels: [{ name: 'factory-command' }], user: { login: 'ceo' },
+    comments: 0, created_at: '2026-01-05T09:00:00Z', updated_at: '2026-01-05T10:00:00Z', closed_at: '2026-01-05T10:00:00Z', html_url: `https://github.com/o/Factory/issues/${400 + k}` });
+}
+issues.push(...KPI.issues);
 const pulls = [{ number: 5, title: 'feat(tidy-tasks): plan stage', state: 'open', mergeable: true, head: { ref: 'claude/kind-ritchie', sha: 'abc' }, base: { ref: 'main' },
   user: { login: 'claude[bot]' }, html_url: 'https://github.com/o/Factory/pull/5' }];
+for (let k = 0; k < 105; k++) {
+  pulls.push({ number: 600 + k, title: `chore: old change ${k}`, state: 'closed', mergeable: null, head: { ref: `chore/old-${k}`, sha: `o${k}` }, base: { ref: 'main' },
+    user: { login: 'claude[bot]' }, created_at: '2026-01-05T09:00:00Z', closed_at: '2026-01-05T10:00:00Z', merged_at: null, html_url: `https://github.com/o/Factory/pull/${600 + k}` });
+}
+pulls.push(...KPI.pulls);
 const b64 = t => Buffer.from(t, 'utf8').toString('base64');
 const calls = [];
 // Test controls: blobs that answer 500, and a delay on reading branch trees (to load slowly on purpose).
-const failBlobs = new Set(), slow = { trees: 0 };
+const failBlobs = new Set(), slow = { trees: 0, metrics: 0 };
+// KPI-2-4: when the runs file was sent (how many times).
+const metricsReads = { served: 0 };
 
 // A list as GitHub pages it (MF-9-6): per_page (default 30, at most 100) and page (from 1), oldest first, with a Link header
 // naming the next, last, first and prev pages.
@@ -123,7 +161,9 @@ function api(method, path, query, body) {
   if ((m = /^\/git\/blobs\/(\w+)$/.exec(p)) && failBlobs.has(m[1])) return [500, { message: 'Server Error' }];
   if ((m = /^\/git\/blobs\/(\w+)$/.exec(p))) return blobs.has(m[1]) ? [200, { content: b64(blobs.get(m[1])), encoding: 'base64' }] : [404, {}];
   if ((m = /^\/contents\/(.+)$/.exec(p))) {
-    const s = filesAt(query.get('ref') || 'main').get(m[1]);
+    const files = treeOf(query.get('ref') || 'main') ? filesAt(query.get('ref') || 'main') : new Map();
+    const s = files.get(m[1]);
+    if (s && blobs.get(s).length > 1e6) return [200, { content: '', encoding: 'none', sha: s, path: m[1], size: blobs.get(s).length }]; // as GitHub: over 1 MB, use the blob API
     return s ? [200, { content: b64(blobs.get(s)), sha: s, path: m[1] }] : [404, { message: 'Not Found' }];
   }
   if ((m = /^\/git\/ref\/heads\/(.+)$/.exec(p))) return refs.has(m[1]) ? [200, { object: { sha: refs.get(m[1]) } }] : [404, {}];
@@ -138,7 +178,10 @@ function api(method, path, query, body) {
     if (commits.get(body.sha).parents[0] !== refs.get(m[1])) return [422, { message: 'Update is not a fast forward' }];
     refs.set(m[1], body.sha); calls.push(['commit', m[1], commits.get(body.sha).message]); return [200, {}];
   }
-  if (p === '/issues' && method === 'GET') return [200, issues.filter(i => i.labels.some(l => l.name === query.get('labels')))];
+  if (p === '/issues' && method === 'GET') {
+    const state = query.get('state') || 'open';
+    return paginate(issues.filter(i => i.labels.some(l => l.name === query.get('labels')) && (state === 'all' || i.state === state)), query, `${R}/issues`);
+  }
   if (p === '/issues' && method === 'POST') {
     const i = { number: 10 + issues.length, title: body.title, body: body.body, state: 'open', labels: body.labels.map(name => ({ name })), user: { login: 'ceo' },
       comments: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), html_url: 'https://github.com/o/Factory/issues/x' };
@@ -161,7 +204,7 @@ function api(method, path, query, body) {
   }
   if ((m = /^\/labels\/(.+)$/.exec(p))) return labels.has(m[1]) ? [200, { name: m[1] }] : [404, { message: 'Not Found' }];
   if (p === '/labels') { labels.add(body.name); return [201, body]; }
-  if (p === '/pulls') return [200, pulls.filter(x => x.state === 'open')];
+  if (p === '/pulls') { const state = query.get('state') || 'open'; return paginate(pulls.filter(x => state === 'all' || x.state === state), query, `${R}/pulls`); }
   if ((m = /^\/pulls\/(\d+)$/.exec(p))) return [200, pulls.find(x => x.number === +m[1])];
   if ((m = /^\/pulls\/(\d+)\/merge$/.exec(p))) { const pr = pulls.find(x => x.number === +m[1]); pr.state = 'closed'; merged.push(pr.number); return [200, { merged: true }]; }
   if (p === '/actions/runs') return [200, { workflow_runs: [] }];
@@ -188,6 +231,9 @@ async function newPage(opts) {
     const req = route.request(), u = new URL(req.url());
     assert.equal(req.headers().authorization, 'Bearer github_pat_TEST');
     if (slow.trees && /\/git\/trees\//.test(u.pathname)) await new Promise(r => setTimeout(r, slow.trees));
+    const metrics = /factory-metrics/.test(decodeURIComponent(u.pathname)) || u.pathname.endsWith(`/git/blobs/${runsBlob}`);
+    if (slow.metrics && metrics) await new Promise(r => setTimeout(r, slow.metrics));
+    if (u.pathname.endsWith(`/git/blobs/${runsBlob}`)) metricsReads.served++;
     const [status, json, headers = {}] = api(req.method(), u.pathname, u.searchParams, req.postData() ? JSON.parse(req.postData()) : null);
     await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(json),
       headers: { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'ETag, Link, X-GitHub-Request-Id', ...headers } });
@@ -266,6 +312,164 @@ await step('projects grouped by type, newest copy of each product', async () => 
   await page.screenshot({ path: join(SHOTS, 'projects.png'), fullPage: true });
 });
 
+// ---------- KPI screen (KPI-2, KPI-3, KPI-5-2) ----------
+// DOM contract chosen for these steps: the screen is #kpis with an h1 "KPIs"; a <select> labelled "Period"; each headline
+// tile is an element with class "tile" holding its title as an element of its own (exact text); "By product", "By kind of command" and "Recent changes" are
+// section.section with that h2 and a <table>; the Overview's card has a heading "Performance".
+const tile = (pg, name) => pg.locator('.tile').filter({ has: pg.getByText(name, { exact: true }) }); // its title is an element of its own
+const rowOf = (pg, sectionName, text) => section(pg, sectionName).locator('tr', { hasText: text });
+const H_ = n => new RegExp(`\\b${n}(\\.0)?\\s*(h|hrs?|hours?)\\b`); // a duration in hours: "4 h", "4.0 hours"
+const K_ = (n, d) => new RegExp(`\\b${n}${d ? `(\\.${d})?` : '(\\.0)?'}\\s*k\\b`, 'i'); // 61300 → "61k" or "61.3k"
+const synced = pg => pg.waitForFunction(() => /^Updated/.test(document.getElementById('sync').textContent), null, { timeout: 30000 });
+
+await step('KPI-3-7 / KPI-2-4: the Overview shows first; its Performance card fills in afterwards', async () => {
+  slow.metrics = 4000;
+  const before = metricsReads.served;
+  try {
+    await page.goto(URL0 + '#overview'); await page.reload();
+    await page.getByRole('heading', { name: /^Waiting for you: \d+$/ }).waitFor();
+    await synced(page);
+    assert.equal(metricsReads.served, before, 'KPI-2-4: the Overview is ready before the run data has been read (load() does not wait for it)');
+    const card = page.getByRole('heading', { name: 'Performance' }).locator('xpath=ancestor::*[self::section or contains(concat(" ", @class, " "), " card ")][1]');
+    await card.waitFor();
+    await card.getByText(K_(61, 3)).first().waitFor({ timeout: 15000 }); // tokens per change, last 30 days
+    const text = await card.innerText();
+    assert.match(text, H_(4), `time per change (median, last 30 days):\n${text}`);
+    assert.match(text, /\b50\s?%/, `defect rate:\n${text}`);
+    assert.equal(await card.locator('a[href="#kpis"]').count() > 0, true, 'a link to KPIs');
+  } finally { slow.metrics = 0; }
+});
+
+await step('KPI-3: the KPI screen shows the headline tiles, both tables and the recent changes', async () => {
+  const served = metricsReads.served;
+  await page.locator('#tabs').getByRole('link', { name: 'KPIs', exact: true }).click();
+  await page.getByRole('heading', { name: 'KPIs', level: 1 }).waitFor();
+  assert.equal(new URL(page.url()).hash, '#kpis');
+  const period = page.getByLabel('Period');
+  assert.equal(await period.evaluate(sel => sel.options[sel.selectedIndex].text), 'Last 30 days', 'KPI-3-2: the default period');
+  assert.deepEqual(await period.evaluate(sel => [...sel.options].map(o => o.text)), ['Last 30 days', 'Last 90 days', 'All time']);
+  await tile(page, 'Tokens per change').getByText(K_(61, 3)).first().waitFor({ timeout: 15000 });
+  assert.ok(metricsReads.served >= served, 'fixture check');
+  const t = async name => (await tile(page, name).innerText()).replace(/\s+/g, ' ');
+  // KPI-3-3, last 30 days: merged in 1, 4 and 10 hours; agent time 12, 20 and 5 minutes; 61,300, 115,000 and 10,000 tokens.
+  assert.match(await t('Time per change'), H_(4), await t('Time per change'));
+  assert.match(await t('Time per change'), /average/i);
+  assert.match(await t('Time per change'), H_(5), 'the average below the median');
+  assert.match(await t('Agent time per change'), /\b12(\.0)?\s*min/, await t('Agent time per change'));
+  assert.match(await t('Tokens per change'), K_(186, 3), `the total below the median: ${await t('Tokens per change')}`);
+  assert.match(await t('Defects after completion'), /\b50\s?%/, await t('Defects after completion'));
+  assert.match(await t('Defects after completion'), /\b1 bugs? in 2 done stories\b/);
+  assert.match(await t('First-pass yield'), /\b75\s?%/, await t('First-pass yield'));
+  assert.match(await t('First-pass yield'), /\b3 of 4\b/);
+  assert.match(await t('PM savings'), /≈\s*25(\.0)?\s*k tokens, 30 min/i, await t('PM savings'));
+  assert.match(await t('PM savings'), /estimate/i, 'savings are labelled as estimates');
+  for (const name of ['Time per change', 'Agent time per change', 'Tokens per change', 'Defects after completion', 'First-pass yield', 'PM savings']) {
+    assert.ok((await t(name)).length > name.length + 25, `${name}: the tile explains itself in a line: "${await t(name)}"`);
+  }
+  // KPI-3-4: by product (changes in the period; stories and savings all-time).
+  const tidy = (await rowOf(page, 'By product', 'Tidy Tasks').innerText()).replace(/\s+/g, ' ');
+  assert.match(tidy, /\b2\.5\s*(h|hours?)\b|\b2 h 30 min\b/, `Tidy Tasks: median of 1 and 4 hours: ${tidy}`);
+  assert.match(tidy, K_(61, 3), tidy); assert.match(tidy, /\b100\s?%/, `first-pass yield 1 of 1: ${tidy}`); assert.match(tidy, K_(20), `saved 20,000 tokens: ${tidy}`);
+  const budget = (await rowOf(page, 'By product', 'Budget Buddy').innerText()).replace(/\s+/g, ' ');
+  assert.match(budget, H_(10), budget); assert.match(budget, K_(115), budget); assert.match(budget, /\b67\s?%/, `first-pass yield 2 of 3: ${budget}`);
+  assert.match(await rowOf(page, 'By product', 'Recipe Planner').innerText(), /—/, 'Recipe Planner: no merged change, no time');
+  await rowOf(page, 'By product', 'Company').waitFor();
+  // KPI-3-5: by kind of command, with the cost caption.
+  await section(page, 'By kind of command').getByText('Cost at API prices. Runs on your subscription are not billed per token.').waitFor();
+  const next = (await section(page, 'By kind of command').locator('tr', { hasText: /next[- ]step/i }).innerText()).replace(/\s+/g, ' ');
+  assert.match(next, K_(176, 3), next); assert.match(next, /\b1\.75\b/, `cost equivalent: ${next}`); assert.match(next, /\b32(\.0)?\b/, `agent minutes: ${next}`);
+  // KPI-3-6: recent changes, linking to the conversation.
+  const r201 = section(page, 'Recent changes').locator('tr', { has: page.locator('a[href="#thread-201"]') });
+  const r201text = (await r201.innerText()).replace(/\s+/g, ' ');
+  assert.match(r201text, /Next step for tidy-tasks/); assert.match(r201text, /merged/i); assert.match(r201text, H_(4)); assert.match(r201text, K_(61, 3));
+  assert.match(await section(page, 'Recent changes').locator('tr', { has: page.locator('a[href="#thread-204"]') }).innerText(), /abandoned/i);
+  assert.match(await section(page, 'Recent changes').locator('tr', { has: page.locator('a[href="#thread-203"]') }).innerText(), /open/i);
+  // KPI-3-9: titles are text.
+  await section(page, 'Recent changes').getByText('<img src=x onerror=', { exact: false }).first().waitFor();
+  assert.equal(await page.evaluate(() => window.__kpiPwned), undefined, 'an issue title never runs as HTML');
+  // KPI-3-8: plain words.
+  const screen = await page.locator('main').innerText();
+  for (const raw of ['duration_ms', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'input_tokens', 'output_tokens', 'cost_usd_equivalent', 'issue_number']) {
+    assert.ok(!screen.includes(raw), `no raw field name "${raw}" on screen`);
+  }
+  for (const kind of ['Input', 'Output', 'Cache read', 'Cache write']) assert.ok(screen.includes(kind), `token kind "${kind}" is named`);
+  await page.screenshot({ path: join(SHOTS, 'kpis.png'), fullPage: true });
+
+  // KPI-3-2: the period switch. 90 days adds #205 (48 h, 200,000 tokens); all time adds #206 (2 h) and 105 old commands.
+  await period.selectOption({ label: 'Last 90 days' });
+  await tile(page, 'Time per change').getByText(H_(7)).first().waitFor();
+  assert.match(await t('Tokens per change'), K_(386, 3), await t('Tokens per change'));
+  assert.match(await t('Defects after completion'), /\b50\s?%/, 'story KPIs do not depend on the period');
+  assert.match(await t('Defects after completion'), /all[- ]time/i, 'and say they are all-time');
+  assert.match(await t('PM savings'), /all[- ]time/i);
+  await period.selectOption({ label: 'All time' });
+  await tile(page, 'Time per change').getByText(H_(13)).first().waitFor(); // the average of 1, 2, 4, 10 and 48 hours
+  assert.equal(await section(page, 'Recent changes').locator('tbody tr').count(), 20, 'the 20 newest changes');
+  // From a change to its conversation, and from there to its pull request.
+  await section(page, 'Recent changes').locator('a[href="#thread-201"]').first().click();
+  await page.locator('a[href="https://github.com/o/Factory/pull/301"]').first().waitFor();
+});
+
+await step('KPI-2-3 / KPI-2-1: a product that cannot be read says so, and without run data the screen explains why', async () => {
+  // A new Budget Buddy resource plan that GitHub fails to send, on a fresh page (so no blob is cached). Only the KPI screen
+  // reads it (load() does not), so the rest of the app works. Every copy of Budget Buddy gets it (the app reads the live one).
+  const PLAN = 'apps/budget-buddy/docs/resources.md';
+  const copies = [...refs.keys()].filter(r => filesAt(r)?.has('apps/budget-buddy/docs/status.md'));
+  const oldPlan = Object.fromEntries(copies.map(r => [r, textAt(r, PLAN)]));
+  for (const r of copies) branchFrom(r, r, { [PLAN]: `${textAt(r, PLAN).trimEnd()}\n| 2026-12-16 | Second opinion skipped | Clear case | 1000 | 2 |\n` }, 'plan');
+  for (const r of copies) failBlobs.add(filesAt(r).get(PLAN));
+  const p2 = await newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await p2.goto(URL0);
+    await p2.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+    await p2.goto(URL0 + '#kpis'); await p2.reload();
+    await rowOf(p2, 'By product', 'Budget Buddy').getByText(/Could not read/).waitFor({ timeout: 15000 });
+    assert.match(await rowOf(p2, 'By product', 'Tidy Tasks').innerText(), /\b100\s?%/, 'the other products still show');
+  } finally {
+    await p2.context().close();
+    failBlobs.clear();
+    for (const r of copies) branchFrom(r, r, { [PLAN]: oldPlan[r] }, 'plan back');
+  }
+  // No factory-metrics branch: Refresh drops the data read before (KPI-2-4), and the screen says there is none yet.
+  refs.delete('factory-metrics');
+  try {
+    await page.goto(URL0 + '#kpis');
+    await page.locator('#refresh').click();
+    await synced(page);
+    await page.getByText('No run data yet').first().waitFor({ timeout: 15000 });
+    const main = await page.locator('main').innerText();
+    assert.match(main, /PR #6|first command/i, 'it says when the data starts');
+    assert.match(await tile(page, 'Tokens per change').innerText(), /—/, 'tokens can\'t be computed: "—"');
+    assert.equal(errors.filter(e => !/Failed to load resource/.test(e)).length, 0, `a missing branch is not an error: ${errors.join('\n')}`);
+    assert.equal(await page.locator('.toast.bad, .toast.error, .error').count(), 0, 'no error shown');
+    await page.screenshot({ path: join(SHOTS, 'kpis-no-data.png'), fullPage: true });
+  } finally {
+    putMetrics();
+    await page.locator('#refresh').click();
+    await synced(page);
+  }
+});
+
+await step('KPI-3-1: the KPIs tab fits on a phone', async () => {
+  const phone = await newPage({ ...devices['Pixel 7'] });
+  try {
+    await phone.goto(URL0);
+    await phone.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+    await phone.goto(URL0 + '#kpis'); await phone.reload();
+    await phone.getByRole('heading', { name: 'KPIs', level: 1 }).waitFor();
+    assert.ok(await phone.locator('#tabs').getByRole('link', { name: 'KPIs', exact: true }).isVisible(), 'the tab is visible');
+    await tile(phone, 'Tokens per change').getByText(K_(61, 3)).first().waitFor({ timeout: 15000 });
+    const tabs = await phone.evaluate(() => { const t = document.getElementById('tabs'); return t.scrollWidth - t.clientWidth; });
+    assert.ok(tabs <= 0, `the tab bar fits (overflow ${tabs}px)`);
+    const wide = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    assert.ok(wide <= 0, `no sideways scrolling (overflow ${wide}px)`);
+    await phone.screenshot({ path: join(SHOTS, 'phone-kpis.png'), fullPage: true });
+  } finally { await phone.context().close(); }
+  // Back where the next step starts: the Projects page.
+  await page.getByRole('link', { name: 'Projects' }).click();
+  await page.getByRole('heading', { name: 'Projects' }).waitFor();
+});
+
 await step('read the requirements and the documents (MF-7-2: an injected handler never runs)', async () => {
   const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Tidy Tasks' }) });
   await card.getByRole('link', { name: 'Requirements and documents' }).click();
@@ -338,7 +542,8 @@ await step('portfolio, product cockpit and department board', async () => {
   assert.equal(await design.getByText('Done so far').count(), 0, 'Design is not "Done so far"');
   // MF-8-4: the timeline shows which step is active: the stories are written, the CEO approves the backlog.
   const timeline = page.locator('ol.timeline');
-  assert.match(await timeline.locator('li', { hasText: 'Write stories and backlog' }).getAttribute('class'), /\bst-done\b/);
+  const storiesStep = JSON.parse(textAt('main', 'company/workflows.json')).workflows.find(w => w.id === 'plan').steps.find(x => x.id === 'stories').name;
+  assert.match(await timeline.locator('li', { hasText: storiesStep }).getAttribute('class'), /\bst-done\b/);
   assert.match(await timeline.locator('li', { hasText: 'Approve the backlog' }).getAttribute('class'), /\bst-active\b/);
   await page.screenshot({ path: join(SHOTS, 'cockpit.png'), fullPage: true });
   await product.locator('a.doc-chip', { hasText: 'prd.md' }).click();
@@ -425,8 +630,8 @@ await step('MF-9-2 / MF-9-6: "Reply to the team" only once a run has ended, judg
   const bot = body => ({ user: { login: 'claude[bot]' }, body, updated_at: '2026-12-16T10:00:00Z' });
   const ceo = body => ({ user: { login: 'ceo' }, body, updated_at: '2026-12-16T10:00:00Z' });
   const finished = text => `**Claude finished @ceo's task in 1m 32s** —— [View job](https://github.com/o/Factory/actions/runs/1)\n\n---\n${text}`;
-  const add = (number, title, list) => {
-    issues.push({ number, title, body: 'Run the /company skill.', state: 'open', labels: [{ name: 'factory-command' }], user: { login: 'ceo' },
+  const add = (number, title, list) => { // just updated: GitHub lists it first (sort=updated)
+    issues.unshift({ number, title, body: 'Run the /company skill.', state: 'open', labels: [{ name: 'factory-command' }], user: { login: 'ceo' },
       comments: list.length, created_at: '2026-12-16T09:00:00Z', updated_at: '2026-12-16T10:00:00Z', html_url: `https://github.com/o/Factory/issues/${number}` });
     comments.set(number, list);
   };
@@ -587,6 +792,28 @@ await step('edit a workflow: change agents, add a step; rules block a bad change
   assert.deepEqual(discover.steps[0].agents, ['product-owner', 'market-analyst']);
   assert.deepEqual([discover.steps[1].id, discover.steps[1].agents], ['quick-ux-sketch', ['ux-designer']]);
   assert.deepEqual(saved.workflows.find(w => w.id === 'build-story').steps.map(s => s.id).slice(0, 2), ['red', 'green']);
+});
+
+await step('KPI-4-2: the step editor explains why a never-skipped step cannot have a condition', async () => {
+  await page.goto(URL0 + '#workflows');
+  await page.getByRole('button', { name: /^(Edit workflows|Done editing)$/ }).waitFor();
+  const entered = await page.getByRole('button', { name: 'Edit workflows' }).isVisible();
+  if (entered) await page.getByRole('button', { name: 'Edit workflows' }).click();
+  const dialog = page.getByRole('dialog');
+  try {
+    await page.getByRole('button', { name: 'Build one story (TDD loop)', exact: true }).click();
+    const row = name => page.locator('.srow', { has: page.locator('.sname', { hasText: name }) });
+    await row('Red: failing tests').getByRole('button', { name: 'Edit' }).click();
+    await dialog.getByLabel(/^Only do it if/).fill('the story is tiny');
+    await dialog.getByText(/The project manager may skip steps that have a condition/i).first().waitFor({ timeout: 10000 });
+    await dialog.getByText(/This step is never skipped/i).first().waitFor();
+    await page.screenshot({ path: join(SHOTS, 'workflow-never-skipped.png') });
+  } finally {
+    // Leave the page as the next step expects it.
+    if (await dialog.isVisible()) await dialog.getByRole('button', { name: 'Cancel' }).click();
+    if (await page.getByText('Unsaved changes to the workflows').isVisible()) await page.locator('.unsaved').getByRole('button', { name: 'Discard' }).click();
+    if (entered) await page.getByRole('button', { name: 'Done editing' }).click();
+  }
 });
 
 await step('create a workflow from a copy and run it', async () => {

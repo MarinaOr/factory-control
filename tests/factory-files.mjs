@@ -52,5 +52,15 @@ export const WRITTEN = {
   summary: (text, summary) => text.replace(/## Summary\n[\s\S]*?(?=\n## |\n?$)/, `## Summary\n${summary}\n`),
   backlog: text => `${text.trimEnd()}\n| 1 | STORY-001 Add a task | S | ready | | |\n`,
   story: '# STORY-001: Add a task\n\n- **Status:** ready\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty list, when I add "Buy milk", then it is listed.\n',
-  adr: '# ADR-0001: Use a static web app\n\n- **Status:** accepted\n\nOne page, no server.\n'
+  adr: '# ADR-0001: Use a static web app\n\n- **Status:** accepted\n\nOne page, no server.\n',
+  // The project manager's resource plan (Factory's KPI branch: Plan writes docs/resources.md), with one saving.
+  resources: text => WRITTEN.summary(text, 'Three small stories: the scope review is skipped.')
+    .replace(/(\| Date \| Step skipped or shrunk[^\n]*\n\|[-| ]+\|\n)/, '$1| 2026-12-12 | Scope review skipped | 3 stories only | 12,000 | 15 |\n')
 };
+
+// Fills in the resource plan when the template has one (Factory's KPI branch), so Plan's first step can be done on either
+// version of Factory. files: Map of rel → text (changed in place and returned).
+export function withResourcePlan(files) {
+  if (files.has('docs/resources.md')) files.set('docs/resources.md', WRITTEN.resources(files.get('docs/resources.md')));
+  return files;
+}

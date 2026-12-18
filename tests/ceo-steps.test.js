@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as progress from '../js/progress.js';
-import { needsFactory, factoryJson, newProductFiles, WRITTEN } from './factory-files.mjs';
+import { needsFactory, factoryJson, newProductFiles, withResourcePlan, WRITTEN } from './factory-files.mjs';
 
 const { productTasks, stepStates } = progress;
 const NEEDS = needsFactory('templates/app', 'company/workflows.json', 'company/org.json');
@@ -82,8 +82,8 @@ test('MF-3-3: in Design with an open question, the CEO step waits once the draft
 });
 
 test('MF-3-4: in Plan with the backlog and a story written, the backlog waits for the CEO', NEEDS, () => {
-  const r = run('plan', product([...DRAFTS, 'docs/ux.md', 'docs/architecture.md'], {
-    'docs/adr/0001-stack.md': WRITTEN.adr, 'docs/backlog.md': WRITTEN.backlog, 'docs/stories/STORY-001.md': WRITTEN.story }));
+  const r = run('plan', withResourcePlan(product([...DRAFTS, 'docs/ux.md', 'docs/architecture.md'], {
+    'docs/adr/0001-stack.md': WRITTEN.adr, 'docs/backlog.md': WRITTEN.backlog, 'docs/stories/STORY-001.md': WRITTEN.story })));
   assert.equal(stateOf(r, 'stories'), 'done');
   assert.equal(stateOf(r, 'approve'), 'active');
   assert.deepEqual(tasksFor(r, 'Approve the backlog').map(t => [t.dept, t.state]), [['ceo', 'waiting']]);
