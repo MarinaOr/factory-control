@@ -2,7 +2,7 @@ import { GitHub, GitHubError } from './github.js';
 import {
   PRODUCT_PHASES, VIDEO_STAGES, PRODUCT_TYPES, AGENT_TOOLS, COMMANDS, SLUG_RE, RING_BY_STAGE,
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
-  waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, known, connectionProblem, setupRequest, setupTitle,
+  waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, whereNote, isSessionBranch, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
   answerTitle, answerSent, answerRequest, andList, neverSkipped
 } from './model.js';
@@ -253,7 +253,7 @@ function waitingActions(w) {
     const gate = waitingGate(w.product.stage);
     return [el('button', { class: 'small', type: 'button', onclick: e => {
       if (!window.confirm(`Approve ${gate} for ${w.product.name}? The Chief of Staff records it and continues.`)) return;
-      sendCommand(`[factory] Approve ${gate} for ${w.product.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: w.product.slug, gate }), e.currentTarget);
+      sendCommand(`[factory] Approve ${gate} for ${w.product.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: w.product.slug, gate, branch: w.product.branch }), e.currentTarget);
     } }, `Approve ${gate}`)];
   }
   if (w.kind === 'video') {
@@ -529,8 +529,8 @@ function productCard(p) {
     el('p', { class: 'muted small' }, [p.domain, p.regulated ? 'regulated' : '', p.personalData ? 'personal data' : ''].filter(Boolean).join(' · ') || ' '),
     el('p', { class: 'muted small' }, `Branch: ${p.branch}${p.branches.length > 1 ? ` (also on ${p.branches.filter(b => b !== p.branch).join(', ')})` : ''}`, p.owner ? ` · Owner: ${p.owner}` : ''),
     el('div', { class: 'row' },
-      gate ? el('button', { class: 'small', type: 'button', onclick: e => { if (window.confirm(`Approve ${gate} for ${p.name}?`)) sendCommand(`[factory] Approve ${gate} for ${p.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: p.slug, gate }), e.currentTarget); } }, `Approve ${gate}`) : null,
-      el('button', { class: gate ? 'ghost small' : 'small', type: 'button', onclick: e => sendCommand(`[factory] Next step for ${p.slug}`, COMMANDS.find(c => c.id === 'next').text({ product: p.slug }), e.currentTarget) }, 'Next step'),
+      gate ? el('button', { class: 'small', type: 'button', onclick: e => { if (window.confirm(`Approve ${gate} for ${p.name}?`)) sendCommand(`[factory] Approve ${gate} for ${p.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: p.slug, gate, branch: p.branch }), e.currentTarget); } }, `Approve ${gate}`) : null,
+      el('button', { class: gate ? 'ghost small' : 'small', type: 'button', onclick: e => nextStep(p, e.currentTarget) }, 'Next step'),
       el('a', { href: `#product-${encodeURIComponent(p.slug)}` }, 'Requirements and documents')));
 }
 
@@ -538,7 +538,7 @@ function videoCard(v) {
   return el('div', { class: 'card' },
     el('h3', {}, el('a', { href: `#video-${encodeURIComponent(v.slug)}`, class: 'plainlink' }, v.title)), el('p', { class: 'muted small' }, [v.platform, v.product].filter(Boolean).join(' · ') || ' '),
     pipeline(VIDEO_STAGES.map(([, l]) => l), videoPhase(v.stage)),
-    el('div', { class: 'row' }, el('a', { href: `#video-${encodeURIComponent(v.slug)}` }, 'Brief, script and storyboard'), el('button', { class: 'small', type: 'button', onclick: e => sendCommand(`[factory] Move video ${v.slug} forward`, COMMANDS.find(c => c.id === 'video').text({ video: v.slug }), e.currentTarget) }, 'Next step')));
+    el('div', { class: 'row' }, el('a', { href: `#video-${encodeURIComponent(v.slug)}` }, 'Brief, script and storyboard'), el('button', { class: 'small', type: 'button', onclick: e => sendCommand(`[factory] Move video ${v.slug} forward`, COMMANDS.find(c => c.id === 'video').text({ video: v.slug, videoBranch: v.branch }), e.currentTarget) }, 'Next step')));
 }
 
 // ---------- Documents: what the team wrote, readable ----------
@@ -595,8 +595,8 @@ function viewProduct(slug) {
     p.idea ? el('p', { class: 'muted', style: 'margin-top:10px;max-width:70ch' }, p.idea) : null,
     el('div', { style: 'margin-top:14px' }, pipeline(PRODUCT_PHASES, phaseOf(p.stage))),
     el('div', { class: 'row', style: 'margin-top:12px' },
-      gate ? el('button', { class: 'small', type: 'button', onclick: e => { if (window.confirm(`Approve ${gate} for ${p.name}?`)) sendCommand(`[factory] Approve ${gate} for ${p.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: p.slug, gate }), e.currentTarget); } }, `Approve ${gate}`) : null,
-      el('button', { class: gate ? 'ghost small' : 'small', type: 'button', onclick: e => sendCommand(`[factory] Next step for ${p.slug}`, COMMANDS.find(c => c.id === 'next').text({ product: p.slug }), e.currentTarget) }, 'Next step'),
+      gate ? el('button', { class: 'small', type: 'button', onclick: e => { if (window.confirm(`Approve ${gate} for ${p.name}?`)) sendCommand(`[factory] Approve ${gate} for ${p.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: p.slug, gate, branch: p.branch }), e.currentTarget); } }, `Approve ${gate}`) : null,
+      el('button', { class: gate ? 'ghost small' : 'small', type: 'button', onclick: e => nextStep(p, e.currentTarget) }, 'Next step'),
       el('button', { class: 'ghost small', type: 'button', onclick: () => askTeamDialog(p) }, 'Ask the team…'),
       el('a', { href: `https://github.com/${state.cfg.owner}/${state.cfg.repo}/tree/${encodeURIComponent(p.branch)}/apps/${p.slug}`, target: '_blank', rel: 'noopener' }, 'All files on GitHub')),
     el('section', { class: 'section' }, el('h2', {}, 'Now'), now),
@@ -607,6 +607,14 @@ function viewProduct(slug) {
     el('section', { class: 'section' }, el('h2', {}, 'All documents'),
       groups.length ? groups.map(g => el('div', { class: 'docgroup' }, el('h3', {}, g.name), docList(p.branch, g.docs)))
         : el('p', { class: 'muted' }, 'No documents yet.')));
+}
+
+// Next step for a product. One living only on a session branch is probably being worked on in that session (rule 14):
+// say so first, because a run on GitHub would then only report its status.
+function nextStep(p, button) {
+  if (isSessionBranch(p.branch, p.slug) && !window.confirm(`${p.name} lives on the session branch ${p.branch}${p.owner ? ` (owner: ${p.owner})` : ''}. ` +
+    'If you are working on it in that session, continue there: a run on GitHub only reports its status while another session owns it. Send anyway?')) return;
+  return sendCommand(`[factory] Next step for ${p.slug}`, COMMANDS.find(c => c.id === 'next').text({ product: p.slug, branch: p.branch }), button);
 }
 
 // ---------- Activity: who is working on what (js/progress.js) ----------
@@ -682,7 +690,7 @@ function answerDialog(p, q) {
     el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
       el('button', { type: 'button', onclick: async e => {
         if (!text.value.trim()) { toast('Write your answer first.', true); return; }
-        if (!await sendCommand(answerTitle(p.slug, q), answerRequest(p.slug, q, text.value), e.currentTarget)) return;
+        if (!await sendCommand(answerTitle(p.slug, q), answerRequest(p.slug, q, text.value, p.branch), e.currentTarget)) return;
         close();
         state.activity.delete(p.slug); // its tasks change: the question no longer waits for you
         route();
@@ -743,7 +751,7 @@ function askTeamDialog(p) {
       el('button', { type: 'button', onclick: async e => {
         if (!text.value.trim()) { toast('Write your question first.', true); return; }
         const issue = await sendCommand(`[factory] ${p.name}: ${text.value.trim().split('\n')[0].slice(0, 60)}`,
-          `About product \`${p.slug}\` (apps/${p.slug}, branch ${p.branch}):\n\n${text.value.trim()}`, e.currentTarget);
+          `About product \`${p.slug}\` (apps/${p.slug}):\n\n${text.value.trim()}${whereNote('product', p.slug, p.branch)}`, e.currentTarget);
         if (issue) { close(); location.hash = `#thread-${issue.number}`; }
       } }, 'Send'))
   ]);
@@ -1044,7 +1052,8 @@ function viewTeam() {
     const c = COMMANDS.find(x => x.id === cmd.value);
     pLabel.hidden = !c.needs.includes('product'); vLabel.hidden = !c.needs.includes('video'); gLabel.hidden = !c.needs.includes('gate');
     wLabel.hidden = !c.needs.includes('workflow');
-    text.value = c.text({ product: product.value, video: video.value, gate: gate.value, workflow: workflow.value });
+    text.value = c.text({ product: product.value, video: video.value, gate: gate.value, workflow: workflow.value,
+      branch: d.products.find(p => p.slug === product.value)?.branch, videoBranch: d.videos.find(v => v.slug === video.value)?.branch });
     text.placeholder = c.wrap ? 'Describe the change in plain words, e.g. “Add a Legal team that checks contracts before each release”' : 'Write your instruction to the Chief of Staff';
   };
   [cmd, product, video, gate, workflow].forEach(x => x.addEventListener('change', sync));

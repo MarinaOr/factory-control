@@ -246,24 +246,39 @@ const quote = text => String(text).trim().split('\n').map(l => `> ${l}`.trimEnd(
 
 // The CEO answers one open question in the app: a command for the Chief of Staff, who records it and goes on.
 // The team's question is quoted, so only the CEO's answer reads as the CEO speaking.
-export function answerRequest(slug, q, answer) {
+export function answerRequest(slug, q, answer, branch = 'main') {
   return [
     `I, the CEO, answer ${q.id} for product \`${slug}\`.`, '',
     'The team asked:', '', quote([q.title, q.details].filter(Boolean).join('\n\n')), '',
     'My answer:', '', String(answer).trim(), '',
     `Chief of Staff: move ${q.id} from open-questions.md to decisions.md as one line, then continue with the product's next step.`
-  ].join('\n');
+  ].join('\n') + whereNote('product', slug, branch);
+}
+
+// Where a product or video lives when it is not on main yet (only on its own branch), for the command's body. Factory's
+// /factory skill (step 1) finds the branch too, but naming it saves the search and avoids "not found".
+export function whereNote(kind, slug, branch) {
+  if (!branch || branch === 'main') return '';
+  return `\n\nWhere it lives: ${kind} \`${slug}\` is not on main yet. Its live copy is on branch \`${branch}\`: fetch it ` +
+    `(\`git fetch origin ${branch}\`) and work there, never on a new copy from main. If another session owns it (its ` +
+    'status.md names one, or the branch has fresh commits from a session), follow docs/runbooks/session-clash.md: report ' +
+    'where it stands and change nothing.';
+}
+// A branch some session works on: not main, not the product's own app/<slug> or studio/<slug>, not a command run's branch.
+export function isSessionBranch(branch, slug) {
+  if (!branch || branch === 'main' || branch === `app/${slug}` || branch === `studio/${slug}`) return false;
+  return !/^claude\/issue-\d+-/.test(branch);
 }
 
 // Commands the CEO can send to the team (become GitHub issues for the factory-command workflow).
 export const COMMANDS = [
   { id: 'status', label: 'Company status report', needs: [], text: () => 'Run the `/company` skill (.claude/skills/company/SKILL.md) and report where the company stands and everything waiting for me.' },
-  { id: 'next', label: 'Next step for a product', needs: ['product'], text: a => `Run the \`/factory\` skill (.claude/skills/factory/SKILL.md) for product \`${a.product}\`: report its status and do its next step.` },
-  { id: 'gate', label: 'Approve a gate', needs: ['product', 'gate'], text: a => `I, the CEO, approve gate ${a.gate} for product \`${a.product}\`. Record the approval as the skills describe, move the product to its next stage, refresh the dashboard, and continue with the next step.` },
-  { id: 'marketing', label: 'Marketing ideas or pricing', needs: ['product'], text: a => `Run the \`/marketing\` skill (.claude/skills/marketing/SKILL.md) for \`${a.product}\` in the mode its release ring allows.` },
+  { id: 'next', label: 'Next step for a product', needs: ['product'], text: a => `Run the \`/factory\` skill (.claude/skills/factory/SKILL.md) for product \`${a.product}\`: report its status and do its next step.${whereNote('product', a.product, a.branch)}` },
+  { id: 'gate', label: 'Approve a gate', needs: ['product', 'gate'], text: a => `I, the CEO, approve gate ${a.gate} for product \`${a.product}\`. Record the approval as the skills describe, move the product to its next stage, refresh the dashboard, and continue with the next step.${whereNote('product', a.product, a.branch)}` },
+  { id: 'marketing', label: 'Marketing ideas or pricing', needs: ['product'], text: a => `Run the \`/marketing\` skill (.claude/skills/marketing/SKILL.md) for \`${a.product}\` in the mode its release ring allows.${whereNote('product', a.product, a.branch)}` },
   { id: 'finance', label: 'Finance review', needs: [], text: () => 'Run the `/finance review` skill (.claude/skills/finance/SKILL.md).' },
   { id: 'growth', label: 'Growth review (structure, tools, opportunities)', needs: [], text: () => 'Run the `/growth review` skill (.claude/skills/growth/SKILL.md).' },
-  { id: 'video', label: 'Move a video forward', needs: ['video'], text: a => `Run the \`/studio\` skill (.claude/skills/studio/SKILL.md) for video \`${a.video}\`.` },
+  { id: 'video', label: 'Move a video forward', needs: ['video'], text: a => `Run the \`/studio\` skill (.claude/skills/studio/SKILL.md) for video \`${a.video}\`.${whereNote('video', a.video, a.videoBranch)}` },
   { id: 'workflow', label: 'Run a workflow', needs: ['workflow'], text: a => `Run the \`/workflow\` skill (.claude/skills/workflow/SKILL.md) for workflow \`${a.workflow}\`${a.subject ? ` on \`${a.subject}\`` : ''}.${a.notes ? ` ${a.notes}` : ''}` },
   { id: 'setup', label: 'Change teams, roles or workflows (Ask Claude)', needs: [], wrap: true, text: () => '' },
   { id: 'free', label: 'Anything else (write it yourself)', needs: [], text: () => '' }
