@@ -4,8 +4,9 @@ import {
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, whereNote, isSessionBranch, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
-  answerTitle, answerSent, answerRequest, andList, neverSkipped
+  answerTitle, answerSent, answerRequest, andList, neverSkipped, validateModes
 } from './model.js';
+import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from './modes.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
 import { parseRuns, changesFrom, storyKpis, parseResources, summarise, formatCount, formatMinutes, formatHours, formatPercent, formatCost, kindName } from './kpi.js';
@@ -87,14 +88,15 @@ async function load() {
   const sync = $('sync');
   sync.textContent = 'Reading the organisation…';
   const optional = p => gh.file(p).catch(e => (e.status === 404 ? { text: '', sha: null } : Promise.reject(e)));
-  const [orgFile, proposalsFile, branches, pulls, commands, wfFile, rulesFile] = await Promise.all([
+  const [orgFile, proposalsFile, branches, pulls, commands, wfFile, rulesFile, modesFile] = await Promise.all([
     gh.file('company/org.json'),
     gh.file('company/proposals.md').catch(e => (e.status === 404 ? { text: '', sha: null } : Promise.reject(e))),
     gh.branches(),
     gh.pulls().catch(() => []),
     gh.issues(COMMAND_LABEL).catch(() => []),
     optional('company/workflows.json'),
-    optional('company/workflow-rules.json')
+    optional('company/workflow-rules.json'),
+    optional('company/modes.json')
   ]);
   const scan = branches.filter(b => BRANCH_RE.test(b.name)).slice(0, 40);
   sync.textContent = `Scanning ${scan.length} branches…`;
@@ -152,13 +154,21 @@ async function load() {
     org: JSON.parse(orgFile.text), orgSha: orgFile.sha, proposalsText: proposalsFile.text, proposalsSha: proposalsFile.sha,
     proposals, products: productList.sort((a, b) => a.name.localeCompare(b.name)), videos: videoList,
     pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date(), companyDocs,
-    workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null
+    workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null,
+    modesFile: modesOf(modesFile.text), modesSha: modesFile.sha
   };
   data.stage = companyStage(data.products);
   data.waiting = waitingOf(data);
   sync.textContent = `Updated ${data.loadedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   return data;
 }
+
+// company/modes.json, or null when it is missing or not readable (then the built-in modes are offered).
+function modesOf(text) {
+  if (!text) return null;
+  try { const data = JSON.parse(text); return Array.isArray(data?.modes) ? data : null; } catch { return null; }
+}
+const modeList = d => d.modesFile?.modes || BUILT_IN_MODES;
 
 const waitingOf = d => waitingItems(d.products, d.videos, d.proposals, { commands: d.commands, login: state.cfg.login });
 
@@ -216,6 +226,8 @@ function viewOverview() {
   return el('div', {},
     el('p', { class: 'muted small' }, `${d.org.company || 'Company'} · ${state.cfg.owner}/${state.cfg.repo}`),
     el('h1', {}, `Stage ${s.n} of ${stages.at(-1)?.n ?? 5}: ${s.name}`),
+    el('p', { style: 'margin-top:10px' }, el('a', { class: 'pill modepill', href: '#organisation', title: 'Which departments are on: change it on the Organisation page' },
+      `Mode: ${modeOfOrg(d.org, modeList(d))?.name || 'Custom'}`)),
     el('p', { class: 'muted', style: 'margin-top:10px;max-width:62ch' }, s.meaning, ' Includes products still on their branches.'),
     el('div', { class: 'kpis' },
       [[d.org.departments.length, 'departments'], [active === agents.length ? agents.length : `${active}/${agents.length}`, 'agents active'],
@@ -308,6 +320,8 @@ function viewOrganisation() {
         el('button', { class: 'ghost', type: 'button', onclick: () => addDepartmentDialog(changed) }, 'Add department'),
         el('button', { type: 'button', onclick: () => addAgentDialog(changed) }, 'Add agent'))),
     el('p', { class: 'muted', style: 'margin:8px 0 20px;max-width:70ch' }, 'Switch agents or whole departments on and off, edit roles, move or add staff. Changes are saved to company/org.json together when you press Save. A silenced agent is blocked from running. For anything bigger, such as a new team with its own way of working, use Ask Claude: describe it in plain words and Claude prepares it as a pull request for you.'),
+    modesSection(d),
+    el('h2', { style: 'margin:32px 0 12px' }, 'Departments'),
     exec ? el('div', { class: 'card', style: 'margin-bottom:16px' },
       el('h3', {}, exec.name), ...exec.members.map(m => el('div', {}, el('b', {}, m.title), el('div', { class: 'muted small' }, m.role)))) : null,
     el('div', { class: 'grid' }, depts.map(dep => {
@@ -333,6 +347,144 @@ function viewOrganisation() {
       el('div', { class: 'row' },
         el('button', { class: 'ghost small', type: 'button', style: 'color:inherit', onclick: () => { state.org = clone(d.org); state.orgDirty = false; state.newFiles = {}; state.orgAsks = []; route(); } }, 'Discard'),
         el('button', { class: 'small', type: 'button', onclick: e => saveOrg(e.currentTarget) }, 'Save'))) : null);
+}
+
+// ---------- Modes (company/modes.json): one click switches departments on and off ----------
+const deptNames = (org, ids) => ids.map(id => org.departments.find(x => x.id === id)?.name || id);
+const agentTitle = (org, id) => { for (const d of org.departments) for (const m of d.members) if (m.id === id) return m.title || id; return id; };
+
+function modesSection(d) {
+  const modes = modeList(d), now = modeOfOrg(d.org, modes);
+  const problems = d.modesFile ? validateModes(d.modesFile, d.org) : [];
+  return el('section', { class: 'modes' },
+    el('div', { class: 'spread' }, el('h2', {}, 'Modes'),
+      el('button', { class: 'ghost small', type: 'button', onclick: () => editModesDialog() }, 'Edit modes')),
+    el('p', { class: 'current' }, `Current mode: ${now?.name || 'Custom'}`),
+    el('p', { class: 'muted small', style: 'max-width:70ch' },
+      now ? 'A mode switches whole departments on or off in one click. Before you switch, you see what stops and what is skipped.'
+        : 'Custom: the departments are switched on and off in a way no mode describes. Switch to a mode, or add one with Edit modes.',
+      d.modesFile ? '' : ' These are the built-in modes; editing them creates company/modes.json.'),
+    problems.length ? el('p', { class: 'small warn' }, `company/modes.json has problems: ${problems.join(' ')}`) : null,
+    el('div', { class: 'grid' }, modes.map(m => modeCard(d, m, m === now))));
+}
+
+function modeCard(d, m, isNow) {
+  const listed = Object.entries(m.departments || {}).filter(([id]) => id !== 'executive' && d.org.departments.some(x => x.id === id));
+  const onIds = listed.filter(([, on]) => on === true).map(([id]) => id), offIds = listed.filter(([, on]) => on === false).map(([id]) => id);
+  const rest = d.org.departments.filter(x => x.id !== 'executive' && !(x.id in (m.departments || {}))).map(x => x.name);
+  return el('div', { class: `card mode${isNow ? ' now' : ''}` },
+    el('div', { class: 'spread head' }, el('h3', {}, m.name || m.id), isNow ? el('span', { class: 'pill acc' }, 'Current') : null),
+    m.about ? el('p', { class: 'muted small' }, m.about) : null,
+    el('p', { class: 'small' }, el('b', {}, 'On: '), onIds.length ? deptNames(d.org, onIds).join(', ') : 'none'),
+    el('p', { class: 'small' }, el('b', {}, 'Off: '), offIds.length ? deptNames(d.org, offIds).join(', ') : 'none'),
+    rest.length ? el('p', { class: 'small muted' }, `Left as they are: ${rest.join(', ')}`) : null,
+    el('div', { class: 'row' }, el('button', { class: 'small', type: 'button', disabled: isNow, title: isNow ? 'This is the current mode' : null,
+      onclick: () => switchModeDialog(m) }, 'Switch to this mode')));
+}
+
+// The preview: what stops, what is skipped and what comes back, before anything is saved.
+function impactView(org, impact) {
+  const step = s => el('li', {},
+    el('b', {}, `${s.workflowName} › ${s.stepName}`), ' — ', el('span', { class: s.outcome === 'stops here' ? 'warn' : '' }, s.outcome),
+    el('span', { class: 'muted' }, ` (${andList(s.agents.map(a => agentTitle(org, a)))} off${s.whole ? '' : '; the others still do their part'})`));
+  const all = impact.silenced.flatMap(x => x.steps);
+  const legend = [];
+  if (all.some(s => s.outcome === 'skipped and reported')) legend.push('Skipped and reported: the team leaves that part out and tells you what it left out.');
+  if (all.some(s => s.outcome === 'stops here')) legend.push('Stops here: a protected step (tests, reviews, gates, your approvals). The team stops there and asks you.');
+  return el('div', { class: 'stack impact' },
+    impact.effects.length ? el('div', {}, el('h3', {}, 'What changes for the company'), el('ul', {}, impact.effects.map(e => el('li', {}, e)))) : null,
+    impact.backOn.length ? el('div', {}, el('h3', {}, 'Back on'), el('p', {}, `${andList(impact.backOn.map(b => b.name))} start working again.`)) : null,
+    impact.silenced.length ? el('div', {}, el('h3', {}, 'Turns off, and the steps that need them'),
+      ...legend.map(l => el('p', { class: 'muted small' }, l)),
+      ...impact.silenced.map(x => el('div', { class: 'impact-dept' }, el('p', {}, el('b', {}, x.name)),
+        x.steps.length ? el('ul', {}, [...x.steps].sort((a, b) => (b.outcome === 'stops here') - (a.outcome === 'stops here')).map(step)) : el('p', { class: 'muted small' }, 'None of its agents has a step in the workflows.')))) : null,
+    !impact.silenced.length && !impact.backOn.length && !impact.effects.length ? el('p', {}, 'Nothing changes: the departments are already set this way.') : null);
+}
+
+function switchModeDialog(m) {
+  if (state.orgDirty) { toast('Your edits to the organisation are not saved yet. Save or discard them first, then switch modes.', true); return; }
+  const d = state.data, next = applyMode(d.org, m);
+  const impact = modeImpact(d.org, next, d.workflows || { workflows: [] }, d.rules || {});
+  openDialog(close => [
+    el('h2', {}, `Switch to “${m.name}”?`),
+    m.about ? el('p', { class: 'muted' }, m.about) : null,
+    impactView(d.org, impact),
+    el('p', { class: 'small note' }, 'Switching saves company/org.json on GitHub in one commit. Agents of a department that is off can’t run. You can switch back at any time.'),
+    el('div', { class: 'row end' },
+      el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: async e => {
+        const ok = await busy(e.currentTarget, async () => {
+          const current = await state.gh.file('company/org.json');
+          if (current.sha !== d.orgSha) throw new Error('Someone changed the organisation on GitHub since you loaded it. Refresh, then switch again.');
+          await state.gh.commit('main', { 'company/org.json': JSON.stringify(next, null, 2) + '\n' }, `chore(company): CEO switches to mode ${m.name} (Factory Control)`);
+          return true;
+        });
+        if (!ok) return;
+        close(); $('dialog-form').replaceChildren();
+        toast(`Switched to ${m.name}. The dashboard refreshes on GitHub in a minute.`);
+        refresh(true);
+      } }, 'Switch'))
+  ]);
+}
+
+// Edit modes: rename, describe, switch departments per mode, add or delete; saved as company/modes.json.
+function editModesDialog() {
+  const d = state.data, base = d.modesFile || { modes: BUILT_IN_MODES };
+  const draft = clone(base), loadedSha = d.modesSha;
+  const depts = d.org.departments.filter(x => x.id !== 'executive');
+  const list = el('div', { class: 'stack' }), problems = el('div', { class: 'small warn', role: 'alert' });
+  const draw = () => list.replaceChildren(...draft.modes.map((m, i) => {
+    const name = el('input', { value: m.name || '', placeholder: 'e.g. Just build software' });
+    name.addEventListener('input', () => { m.name = name.value; });
+    const about = el('textarea', { placeholder: 'One sentence: when you use this mode.', style: 'min-height:64px' });
+    about.value = m.about || '';
+    about.addEventListener('input', () => { m.about = about.value; });
+    const boxes = depts.map(dep => {
+      const c = el('input', { type: 'checkbox' });
+      const listed = typeof m.departments?.[dep.id] === 'boolean';
+      c.checked = listed && m.departments[dep.id]; c.indeterminate = !listed;
+      c.addEventListener('change', () => { m.departments = { ...(m.departments || {}), [dep.id]: c.checked }; });
+      return el('label', { class: 'check', title: listed ? null : 'Not set: this mode leaves it as it is' }, c, dep.name);
+    });
+    return el('fieldset', { class: 'card modeedit' }, el('legend', {}, m.name || `New mode ${i + 1}`),
+      el('label', {}, 'Name', name), el('label', {}, 'About', about),
+      el('div', { class: 'small muted' }, 'On when ticked, off when not. The Executive Office is always on.'),
+      el('div', { class: 'row depts' }, boxes),
+      el('div', { class: 'row end' }, el('button', { class: 'ghost small', type: 'button', onclick: () => { draft.modes.splice(i, 1); draw(); } }, `Delete ${m.name || 'this mode'}`)));
+  }));
+  draw();
+  openDialog(close => [
+    el('h2', {}, 'Edit modes'),
+    el('p', { class: 'muted small' }, 'Each mode switches departments on or off in one click. Saved to company/modes.json on GitHub.'),
+    list,
+    el('div', { class: 'row' }, el('button', { class: 'ghost', type: 'button', onclick: () => {
+      draft.modes.push({ id: '', name: '', about: '', departments: Object.fromEntries(depts.map(x => [x.id, true])) }); draw();
+      list.lastElementChild?.querySelector('input')?.focus();
+    } }, 'Add mode')),
+    problems,
+    el('div', { class: 'row end' },
+      el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: async e => {
+        const out = clone(draft);
+        for (const m of out.modes) {
+          m.name = String(m.name || '').trim(); m.about = String(m.about || '').trim();
+          if (!m.id) m.id = uniqueId(m.name || 'mode', out.modes.map(x => x.id).filter(Boolean));
+        }
+        const errors = validateModes(out, d.org);
+        problems.replaceChildren(...errors.map(x => el('p', {}, x)));
+        if (errors.length) { toast(errors[0], true); return; }
+        const ok = await busy(e.currentTarget, async () => {
+          const current = await state.gh.file('company/modes.json').catch(err => (err.status === 404 ? { sha: null } : Promise.reject(err)));
+          if (current.sha !== loadedSha) throw new Error('Someone changed the modes on GitHub since you loaded them. Your edits are still here: copy them, Refresh, then redo them.');
+          await state.gh.commit('main', { 'company/modes.json': JSON.stringify(out, null, 2) + '\n' }, 'chore(company): CEO updates the modes (Factory Control)');
+          return true;
+        });
+        if (!ok) return;
+        close(); $('dialog-form').replaceChildren(); // nothing of the editor stays behind in the page
+        toast('Modes saved.');
+        refresh(true);
+      } }, 'Save modes'))
+  ]);
 }
 
 function toggle(checked, label, onChange, disabled = false, disabledText = '') {

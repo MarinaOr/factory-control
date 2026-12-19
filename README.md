@@ -10,6 +10,16 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
   replied last and waits for you (not while its run is still working). In external testing, inviting testers counts
   as done once the status Log, after the G4 approval, says the testers were invited. Every product or video marked "Needs you" is in it.
 - **Organisation**: every department and agent. Switch them on or off (silenced agents can't run), edit roles, move or remove staff, and add agents or departments. All changes are saved together as one commit.
+- **Modes** (top of Organisation): switch whole departments on or off in one click, for example **Just build software**
+  (product, design, engineering and quality on; marketing, videos, finance and growth off), **Full company** or
+  **Launch**. Before you switch, a preview says what stops: each workflow step whose people would all be silenced, marked
+  "skipped and reported" (optional work) or "stops here" (a protected step such as tests, reviews or a gate), plus
+  company-wide effects such as "No cost notes" or "Videos pause", and which departments come back on. Any department
+  but the Executive Office can be turned off; the app warns, and the team stops when it reaches a step that needs a
+  silenced department. Switching is one commit to `company/org.json` (only the departments' `active` flags change;
+  agents silenced on their own stay silenced). **Edit modes** renames them, changes their description, sets each
+  department on or off, adds or deletes modes, and saves `company/modes.json` (the built-in modes are used until it
+  exists). The Overview shows the current mode, or "Custom" when no mode matches.
 - **Workflows**: how the company works.
   - An architecture view: you, GitHub and the team, with live numbers.
   - Every workflow as swimlanes: who does each step, when, and what it hands on.
@@ -103,6 +113,8 @@ repositories get 2,000 free minutes a month on GitHub Free. The app itself is ho
 | Save the organisation | one commit to `main`: `company/org.json` plus new or removed `.claude/agents/<id>.md` (refused if someone changed org.json in the meantime) |
 | Save workflows | one commit to `main`: `company/workflows.json` (refused if it breaks a rule or changed in the meantime); Factory's `factory-refresh` then redraws `docs/workflows.md` |
 | Remove an agent | refused while a workflow still uses it |
+| Switch to a mode | one commit to `main`: `company/org.json` with the departments' `active` flags set (refused if org.json changed in the meantime) |
+| Save modes | one commit to `main`: `company/modes.json` (checked first; refused if it changed in the meantime) |
 | Silence an agent or department | `"active": false` in org.json; Factory's `guard-agents.py` hook then blocks it |
 | Accept, park or reject a proposal | rewrites its `Status` and `Decision` lines in `company/proposals.md` |
 | New product or video | renders `templates/app` or `templates/video` into `apps/<slug>` or `studio/<slug>` on `main`, and can start discovery |
@@ -128,6 +140,8 @@ FACTORY_DIR=../factory node tests/e2e.mjs  # browser test against a fake GitHub 
 - `js/markdown.js`: the document renderer and its link policy.
 - `js/model.js`: parsing and rules, with no network and no DOM. It mirrors `scripts/company-dashboard.py` and
   `scripts/workflows.py` (`validate`) in Factory, so keep them in step.
+- `js/modes.js`: department modes: the built-in ones, applying a mode, finding the current one and what a switch
+  stops (no network, no DOM). `validateModes` in `js/model.js` mirrors `validate_modes` in Factory's `scripts/workflows.py`.
 - `js/kpi.js`: the KPIs from the run records, commands, pull requests, stories and resource plans (no network, no DOM).
   It mirrors `scripts/run-metrics.py` (`parse_title`) and `docs/process.md` ("KPIs") in Factory.
 - `js/github.js`: a small client for the GitHub REST API.
