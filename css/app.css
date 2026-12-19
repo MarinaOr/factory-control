@@ -252,3 +252,18 @@ table.kpitable td::before{content:attr(data-label);color:var(--mute);font-size:1
 table.kpitable td[colspan]{display:block;text-align:left}
 table.kpitable td[colspan]::before{display:block}
 }
+/* Modes */
+section.modes{display:grid;gap:10px;margin:28px 0 8px}
+section.modes .current{font:500 20px/1.2 Spectral,Georgia,serif}
+.card.mode.now{border-color:var(--acc);box-shadow:inset 0 3px 0 var(--acc)}
+.card.mode .row{margin-top:auto}
+.pill.modepill{text-decoration:none;color:var(--ink)}
+.pill.modepill:hover{border-color:var(--acc)}
+fieldset.modeedit{margin:0;min-width:0}
+fieldset.modeedit legend{font:600 15px Inter,system-ui,sans-serif;padding:0 6px}
+fieldset.modeedit .depts{gap:4px 14px}
+.impact h3{font:600 16px/1.3 Inter,system-ui,sans-serif;margin-bottom:6px}
+.impact ul{margin:4px 0 0;padding-left:20px;display:grid;gap:4px}
+.impact-dept{margin-top:8px}
+
+.member.off .model b{text-decoration:none}

@@ -188,7 +188,7 @@ export function agentMarkdown({ id, title, description, tools, department, missi
     '## When you finish',
     'Return to the Chief of Staff: what you did, what is waiting for the CEO, and any proposals you added to `company/proposals.md`.'
   ].join('\n');
-  return `---\nname: ${id}\ndescription: ${description.replace(/\s+/g, ' ').trim()}\ntools: ${tools.join(', ')}\nmodel: inherit\n---\n\n${body}\n`;
+  return `---\nname: ${id}\ndescription: ${description.replace(/\s+/g, ' ').trim()}\ntools: ${tools.join(', ')}\nmodel: sonnet\n---\n\n${body}\n`;
 }
 
 export function removeMember(org, id) {
@@ -549,3 +549,38 @@ export function connectionProblem({ owner = '', repo = '', token = '' }) {
   if (/\s/.test(token.trim())) return 'The token has a space or line break in it: copy it again in one piece.';
   return '';
 }
+
+// ---- Department modes (company/modes.json) ----
+// Mirrors validate_modes in Factory's scripts/workflows.py: ids are slugs and unique, every mode has a name, departments
+// exist in org.json and are on (true) or off (false), and the Executive Office is never off. Plain words.
+export function validateModes(data, org) {
+  const errors = [], names = new Map((org?.departments || []).map(d => [d.id, d.name || d.id])), seen = new Set();
+  const list = data?.modes;
+  if (!Array.isArray(list)) return ['company/modes.json needs a list of modes.'];
+  list.forEach((m, i) => {
+    const id = typeof m?.id === 'string' ? m.id : '', name = typeof m?.name === 'string' ? m.name.trim() : '';
+    const where = name ? `Mode “${name}”` : `Mode ${i + 1}`;
+    if (!SLUG_RE.test(id)) errors.push(`${where}: its id '${id}' must be 2-41 lowercase letters, digits or dashes, starting with a letter.`);
+    else if (seen.has(id)) errors.push(`${where}: another mode already has the id '${id}'. Each mode needs its own.`);
+    seen.add(id);
+    if (!name) errors.push(`${where}: give the mode a name.`);
+    const depts = m?.departments;
+    if (!depts || typeof depts !== 'object' || Array.isArray(depts) || !Object.keys(depts).length) { errors.push(`${where}: say which departments are on and which are off.`); return; }
+    for (const [dept, on] of Object.entries(depts)) {
+      if (!names.has(dept)) { errors.push(`${where}: there is no department '${dept}' in company/org.json.`); continue; }
+      if (typeof on !== 'boolean') errors.push(`${where}: ${names.get(dept)} must be on (true) or off (false), not ${JSON.stringify(on)}.`);
+      else if (dept === 'executive' && !on) errors.push(`${where}: the ${names.get(dept)} can't be turned off. It runs the company and answers to you.`);
+    }
+  });
+  return errors;
+}
+
+// ---- Agent models (.claude/agents/<id>.md front matter) ----
+// The model an agent runs on: the `model:` value of its front matter, or '' when it names none.
+export function agentModel(markdown) {
+  const front = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/.exec(String(markdown || ''));
+  if (!front) return '';
+  return ((/^model:[ \t]*(.*)$/m.exec(front[1]) || [])[1] || '').trim();
+}
+export const MODEL_LABEL = { opus: 'Opus (strongest)', sonnet: 'Sonnet', haiku: 'Haiku (light)', inherit: 'Same as your session' };
+
