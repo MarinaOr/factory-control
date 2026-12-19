@@ -266,3 +266,4 @@ fieldset.modeedit .depts{gap:4px 14px}
 .impact ul{margin:4px 0 0;padding-left:20px;display:grid;gap:4px}
 .impact-dept{margin-top:8px}
 
+.member.off .model b{text-decoration:none}

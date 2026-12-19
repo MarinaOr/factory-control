@@ -4,7 +4,7 @@ import {
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, whereNote, isSessionBranch, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
-  answerTitle, answerSent, answerRequest, andList, neverSkipped, validateModes
+  answerTitle, answerSent, answerRequest, andList, neverSkipped, validateModes, agentModel, MODEL_LABEL
 } from './model.js';
 import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from './modes.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
@@ -101,12 +101,16 @@ async function load() {
   const scan = branches.filter(b => BRANCH_RE.test(b.name)).slice(0, 40);
   sync.textContent = `Scanning ${scan.length} branches…`;
   const products = new Map(), videos = new Map();
-  let companyDocs = [];
+  let companyDocs = [], agentFiles = new Map();
   await pool(scan, 4, async b => {
     const tree = await gh.tree(b.commit.sha);
     const paths = new Map(tree.tree.filter(t => t.type === 'blob').map(t => [t.path, t.sha]));
     const mdUnder = base => [...paths].filter(([p]) => p.startsWith(base) && p.endsWith('.md'));
-    if (b.name === 'main') companyDocs = [...paths].filter(([p]) => COMPANY_DOC_RE.test(p));
+    if (b.name === 'main') {
+      companyDocs = [...paths].filter(([p]) => COMPANY_DOC_RE.test(p));
+      // Only where each agent's file is: the files themselves are read when the Organisation page shows the models.
+      agentFiles = new Map([...paths].map(([p, sha]) => [(/^\.claude\/agents\/([^/]+)\.md$/.exec(p) || [])[1], sha]).filter(([id]) => id));
+    }
     for (const [path, sha] of paths) {
       let m;
       if ((m = /^apps\/([^/]+)\/docs\/status\.md$/.exec(path))) {
@@ -153,7 +157,7 @@ async function load() {
   const data = {
     org: JSON.parse(orgFile.text), orgSha: orgFile.sha, proposalsText: proposalsFile.text, proposalsSha: proposalsFile.sha,
     proposals, products: productList.sort((a, b) => a.name.localeCompare(b.name)), videos: videoList,
-    pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date(), companyDocs,
+    pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date(), companyDocs, agentFiles,
     workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null,
     modesFile: modesOf(modesFile.text), modesSha: modesFile.sha
   };
@@ -321,9 +325,12 @@ function viewOrganisation() {
         el('button', { type: 'button', onclick: () => addAgentDialog(changed) }, 'Add agent'))),
     el('p', { class: 'muted', style: 'margin:8px 0 20px;max-width:70ch' }, 'Switch agents or whole departments on and off, edit roles, move or add staff. Changes are saved to company/org.json together when you press Save. A silenced agent is blocked from running. For anything bigger, such as a new team with its own way of working, use Ask Claude: describe it in plain words and Claude prepares it as a pull request for you.'),
     modesSection(d),
-    el('h2', { style: 'margin:32px 0 12px' }, 'Departments'),
+    el('div', { class: 'spread', style: 'margin:32px 0 12px' }, el('h2', {}, 'Departments'),
+      el('p', { class: 'small' }, 'Each agent shows the model it runs on. ',
+        el('a', { href: `#doc?${new URLSearchParams({ p: 'docs/process.md', b: 'main', h: 'models' })}` }, 'Why these models'))),
     exec ? el('div', { class: 'card', style: 'margin-bottom:16px' },
-      el('h3', {}, exec.name), ...exec.members.map(m => el('div', {}, el('b', {}, m.title), el('div', { class: 'muted small' }, m.role)))) : null,
+      el('h3', {}, exec.name), ...exec.members.map(m => el('div', {}, el('b', {}, m.title), el('div', { class: 'muted small' }, m.role),
+        m.kind === 'human' ? null : el('div', { class: 'small model' }, el('span', { class: 'muted' }, 'Model: '), el('b', {}, "Your session's model"))))) : null,
     el('div', { class: 'grid' }, depts.map(dep => {
       const mode = currentMode(dep, d.stage);
       return el('div', { class: `card${isDeptActive(dep) ? '' : ' off'}` },
@@ -335,6 +342,7 @@ function viewOrganisation() {
           el('b', {}, m.title),
           toggle(m.active !== false, `${m.title} active`, on => { m.active = on; changed(); }, !isDeptActive(dep), 'Department off'),
           el('div', { class: 'role' }, m.role),
+          modelLine(m.id),
           el('div', { class: 'row', style: 'grid-column:1/-1' },
             el('button', { class: 'ghost small', type: 'button', onclick: () => editMemberDialog(dep, m, changed) }, 'Edit'),
             el('span', { class: 'muted small' }, m.id)))),
@@ -485,6 +493,16 @@ function editModesDialog() {
         refresh(true);
       } }, 'Save modes'))
   ]);
+}
+
+// The model an agent runs on, from its .claude/agents/<id>.md on main: read when the Organisation page shows, through
+// the blob cache (so once per file), never in load(). "—" when the agent has no file or the file names no model.
+function modelLine(id) {
+  const value = el('b', {}, '…');
+  const sha = state.data?.agentFiles?.get(id);
+  if (!sha) value.textContent = '—';
+  else state.gh.blob(sha).then(md => { const m = agentModel(md); value.textContent = m ? MODEL_LABEL[m] || m : '—'; }, () => { value.textContent = '—'; });
+  return el('div', { class: 'small model', style: 'grid-column:1/-1' }, el('span', { class: 'muted' }, 'Model: '), value);
 }
 
 function toggle(checked, label, onChange, disabled = false, disabledText = '') {

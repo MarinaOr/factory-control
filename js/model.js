@@ -188,7 +188,7 @@ export function agentMarkdown({ id, title, description, tools, department, missi
     '## When you finish',
     'Return to the Chief of Staff: what you did, what is waiting for the CEO, and any proposals you added to `company/proposals.md`.'
   ].join('\n');
-  return `---\nname: ${id}\ndescription: ${description.replace(/\s+/g, ' ').trim()}\ntools: ${tools.join(', ')}\nmodel: inherit\n---\n\n${body}\n`;
+  return `---\nname: ${id}\ndescription: ${description.replace(/\s+/g, ' ').trim()}\ntools: ${tools.join(', ')}\nmodel: sonnet\n---\n\n${body}\n`;
 }
 
 export function removeMember(org, id) {
@@ -574,3 +574,13 @@ export function validateModes(data, org) {
   });
   return errors;
 }
+
+// ---- Agent models (.claude/agents/<id>.md front matter) ----
+// The model an agent runs on: the `model:` value of its front matter, or '' when it names none.
+export function agentModel(markdown) {
+  const front = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/.exec(String(markdown || ''));
+  if (!front) return '';
+  return ((/^model:[ \t]*(.*)$/m.exec(front[1]) || [])[1] || '').trim();
+}
+export const MODEL_LABEL = { opus: 'Opus (strongest)', sonnet: 'Sonnet', haiku: 'Haiku (light)', inherit: 'Same as your session' };
+

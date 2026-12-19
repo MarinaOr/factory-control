@@ -9,7 +9,7 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
   it is written, a final cut to approve or a video to post, proposals to decide, and conversations where the team
   replied last and waits for you (not while its run is still working). In external testing, inviting testers counts
   as done once the status Log, after the G4 approval, says the testers were invited. Every product or video marked "Needs you" is in it.
-- **Organisation**: every department and agent. Switch them on or off (silenced agents can't run), edit roles, move or remove staff, and add agents or departments. All changes are saved together as one commit.
+- **Organisation**: every department and agent. Switch them on or off (silenced agents can't run), edit roles, move or remove staff, and add agents or departments. All changes are saved together as one commit. Each agent shows the model it runs on (Opus, Sonnet or Haiku, from the `model:` line of its `.claude/agents/<id>.md`; "—" when it has none), read only when the page opens; the Chief of Staff runs on your session's model, new agents start on Sonnet, and *Why these models* opens the Models section of Factory's `docs/process.md`.
 - **Modes** (top of Organisation): switch whole departments on or off in one click, for example **Just build software**
   (product, design, engineering and quality on; marketing, videos, finance and growth off), **Full company** or
   **Launch**. Before you switch, a preview says what stops: each workflow step whose people would all be silenced, marked
