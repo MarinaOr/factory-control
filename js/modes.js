@@ -30,10 +30,11 @@ export function applyMode(org, mode) {
   return next;
 }
 
-// The first mode whose listed departments all match org.json (members don't count), or null: "Custom".
+// The first mode that lists departments and whose listed departments all match org.json (members don't count), or
+// null: "Custom". A mode listing none would match any org, so it is never current.
 export function currentMode(org, modes) {
   const byId = new Map((org.departments || []).map(d => [d.id, d]));
-  return (modes || []).find(m => Object.entries(m.departments || {}).every(([id, on]) => byId.has(id) && isDeptActive(byId.get(id)) === (on || id === EXECUTIVE))) || null;
+  return (modes || []).find(m => Object.keys(m.departments || {}).length > 0 && Object.entries(m.departments).every(([id, on]) => byId.has(id) && isDeptActive(byId.get(id)) === (on || id === EXECUTIVE))) || null;
 }
 
 // What a switch from org to nextOrg stops, skips or brings back, in plain words for the preview.
@@ -49,9 +50,11 @@ export function modeImpact(org, nextOrg, workflows, rules = {}) {
     const mine = new Set((d.members || []).filter(m => isMemberActive(d, m)).map(m => m.id)); // newly silenced by this switch
     const steps = agentSteps.filter(([, s]) => s.agents.some(a => mine.has(a))).map(([w, s]) => {
       const whole = s.agents.every(a => !activeIn(nextOrg, a));
-      const protectedStep = required.has(`${w.id} › ${s.id}`) || s.agents.some(a => never.has(a));
+      // A required step, or one whose never-skipped agent (tests, audits, review, compliance) is off, can't go on without
+      // them: the team stops there, even when others on the step are still on.
+      const stops = required.has(`${w.id} › ${s.id}`) || s.agents.some(a => never.has(a) && !activeIn(nextOrg, a));
       return { workflow: w.id, workflowName: w.name || w.id, step: s.id, stepName: s.name || s.id, agents: s.agents.filter(a => mine.has(a)), whole,
-        outcome: whole && protectedStep ? 'stops here' : 'skipped and reported' };
+        outcome: stops ? 'stops here' : 'skipped and reported' };
     });
     return { dept: d.id, name: d.name || d.id, steps };
   });

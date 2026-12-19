@@ -565,7 +565,7 @@ export function validateModes(data, org) {
     seen.add(id);
     if (!name) errors.push(`${where}: give the mode a name.`);
     const depts = m?.departments;
-    if (!depts || typeof depts !== 'object' || Array.isArray(depts)) { errors.push(`${where}: say which departments are on and which are off.`); return; }
+    if (!depts || typeof depts !== 'object' || Array.isArray(depts) || !Object.keys(depts).length) { errors.push(`${where}: say which departments are on and which are off.`); return; }
     for (const [dept, on] of Object.entries(depts)) {
       if (!names.has(dept)) { errors.push(`${where}: there is no department '${dept}' in company/org.json.`); continue; }
       if (typeof on !== 'boolean') errors.push(`${where}: ${names.get(dept)} must be on (true) or off (false), not ${JSON.stringify(on)}.`);

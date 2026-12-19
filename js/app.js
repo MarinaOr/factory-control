@@ -159,18 +159,24 @@ async function load() {
     proposals, products: productList.sort((a, b) => a.name.localeCompare(b.name)), videos: videoList,
     pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date(), companyDocs, agentFiles,
     workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null,
-    modesFile: modesOf(modesFile.text), modesSha: modesFile.sha
+    modesSha: modesFile.sha
   };
+  const modes = modesOf(modesFile.text, data.org);
+  data.modesFile = modes.data || null; data.modesProblem = modes.problem || null;
   data.stage = companyStage(data.products);
   data.waiting = waitingOf(data);
   sync.textContent = `Updated ${data.loadedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   return data;
 }
 
-// company/modes.json, or null when it is missing or not readable (then the built-in modes are offered).
-function modesOf(text) {
-  if (!text) return null;
-  try { const data = JSON.parse(text); return Array.isArray(data?.modes) ? data : null; } catch { return null; }
+// company/modes.json: { data } when it can be used, { problem } when it exists but can't be (then the built-in modes
+// are offered, and saving asks before replacing it), or {} when it is missing.
+function modesOf(text, org) {
+  if (!text) return {};
+  let data;
+  try { data = JSON.parse(text); } catch { return { problem: 'it is not valid JSON' }; }
+  const errors = validateModes(data, org);
+  return errors.length ? { problem: errors.join(' ') } : { data };
 }
 const modeList = d => d.modesFile?.modes || BUILT_IN_MODES;
 
@@ -363,7 +369,7 @@ const agentTitle = (org, id) => { for (const d of org.departments) for (const m 
 
 function modesSection(d) {
   const modes = modeList(d), now = modeOfOrg(d.org, modes);
-  const problems = d.modesFile ? validateModes(d.modesFile, d.org) : [];
+  const missing = !d.modesFile && !d.modesProblem;
   return el('section', { class: 'modes' },
     el('div', { class: 'spread' }, el('h2', {}, 'Modes'),
       el('button', { class: 'ghost small', type: 'button', onclick: () => editModesDialog() }, 'Edit modes')),
@@ -371,8 +377,8 @@ function modesSection(d) {
     el('p', { class: 'muted small', style: 'max-width:70ch' },
       now ? 'A mode switches whole departments on or off in one click. Before you switch, you see what stops and what is skipped.'
         : 'Custom: the departments are switched on and off in a way no mode describes. Switch to a mode, or add one with Edit modes.',
-      d.modesFile ? '' : ' These are the built-in modes; editing them creates company/modes.json.'),
-    problems.length ? el('p', { class: 'small warn' }, `company/modes.json has problems: ${problems.join(' ')}`) : null,
+      missing ? ' These are the built-in modes; editing them creates company/modes.json.' : ''),
+    d.modesProblem ? el('p', { class: 'small note warn' }, `company/modes.json can't be used: ${d.modesProblem} The built-in modes are shown instead. Saving the modes asks before replacing the file.`) : null,
     el('div', { class: 'grid' }, modes.map(m => modeCard(d, m, m === now))));
 }
 
@@ -476,11 +482,13 @@ function editModesDialog() {
         const out = clone(draft);
         for (const m of out.modes) {
           m.name = String(m.name || '').trim(); m.about = String(m.about || '').trim();
-          if (!m.id) m.id = uniqueId(m.name || 'mode', out.modes.map(x => x.id).filter(Boolean));
+          // A name without Latin letters (変更) gives a generic id: mode, mode-2, …
+          if (!m.id) m.id = uniqueId(/[a-z]/i.test(m.name) ? m.name : 'mode', out.modes.map(x => x.id).filter(Boolean));
         }
         const errors = validateModes(out, d.org);
         problems.replaceChildren(...errors.map(x => el('p', {}, x)));
         if (errors.length) { toast(errors[0], true); return; }
+        if (d.modesProblem && !window.confirm(`company/modes.json on GitHub can't be used (${d.modesProblem}). Replace it with these modes?`)) return;
         const ok = await busy(e.currentTarget, async () => {
           const current = await state.gh.file('company/modes.json').catch(err => (err.status === 404 ? { sha: null } : Promise.reject(err)));
           if (current.sha !== loadedSha) throw new Error('Someone changed the modes on GitHub since you loaded them. Your edits are still here: copy them, Refresh, then redo them.');
