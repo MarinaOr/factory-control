@@ -133,6 +133,8 @@ const calls = [];
 const failBlobs = new Set(), slow = { trees: 0, metrics: 0 };
 // KPI-2-4: when the runs file was sent (how many times).
 const metricsReads = { served: 0 };
+// MODEL-2-1: reads of the agent files on main (.claude/agents/<id>.md), as blobs or through the contents API.
+const agentReads = { blobs: 0, contents: 0 };
 
 // A list as GitHub pages it (MF-9-6): per_page (default 30, at most 100) and page (from 1), oldest first, with a Link header
 // naming the next, last, first and prev pages.
@@ -234,6 +236,9 @@ async function newPage(opts) {
     const metrics = /factory-metrics/.test(decodeURIComponent(u.pathname)) || u.pathname.endsWith(`/git/blobs/${runsBlob}`);
     if (slow.metrics && metrics) await new Promise(r => setTimeout(r, slow.metrics));
     if (u.pathname.endsWith(`/git/blobs/${runsBlob}`)) metricsReads.served++;
+    if (decodeURIComponent(u.pathname).includes('/contents/.claude/agents/')) agentReads.contents++;
+    const blob = /\/git\/blobs\/([0-9a-f]+)$/.exec(u.pathname)?.[1];
+    if (blob && [...filesAt('main')].some(([p, s]) => s === blob && p.startsWith('.claude/agents/'))) agentReads.blobs++;
     const [status, json, headers = {}] = api(req.method(), u.pathname, u.searchParams, req.postData() ? JSON.parse(req.postData()) : null);
     await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(json),
       headers: { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'ETag, Link, X-GitHub-Request-Id', ...headers } });
@@ -1034,7 +1039,7 @@ await step('MF-6-2: when a product cannot be read, every section and the board s
   }
 });
 
-// MODE-3 / MODE-4-2: department modes on the Organisation page. Factory main has no company/modes.json: the built-in
+// MODE-3 / MODE-4-2: department modes on the Organisation page, starting without company/modes.json: the built-in
 // modes are offered. Locators: the "Modes" section is a <section> with the h2 "Modes"; each mode is a .card with its
 // name as h3 and a "Switch to this mode" button; the current mode reads "Current mode: <name>" (or "Custom").
 // The mode editor ("Edit modes") has, per mode in order, inputs labelled "Name" and "About", one switch or checkbox per
@@ -1048,6 +1053,8 @@ const onDialog = d => notes.push(d.message());
 
 await step('MODE-3-1: the Organisation page shows the modes and the current one', async () => {
   const { BUILT_IN_MODES } = await import('../js/modes.js');
+  // MODE-1-2: a Factory without company/modes.json is offered the built-in modes (Factory itself has had one since MODE-5).
+  if (filesAt('main').has('company/modes.json')) branchFrom('main', 'main', { 'company/modes.json': null }, 'a Factory without modes.json');
   await page.goto(URL0 + '#organisation'); await page.reload();
   const modes = modesSection(page);
   await modes.waitFor();
@@ -1215,6 +1222,88 @@ await step('MODE-3-4 / MODE-4-2: a stale modes.json is refused, and the edit is 
   branchFrom('main', 'main', { 'company/org.json': orgBefore }, 'restore');
   await page.goto(URL0 + '#overview'); await page.reload();
   await page.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+});
+
+// MODEL-2 / MODEL-4-1: each agent's model on the Organisation page, read lazily from .claude/agents/<id>.md.
+// A member row is the .member of its title; the Chief of Staff is in the executive card.
+const memberRow = (pg, title) => pg.locator('.member', { has: pg.getByText(title, { exact: true }) });
+const execCard = pg => pg.locator('.card', { has: pg.getByRole('heading', { name: 'Executive Office', exact: true, level: 3 }) });
+const freshPage = async hash => {
+  const p = await newPage({ viewport: { width: 1280, height: 900 } });
+  await p.goto(URL0);
+  await p.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+  await p.goto(URL0 + hash); await p.reload();
+  await p.waitForFunction(() => /^Updated/.test(document.getElementById('sync').textContent));
+  return p;
+};
+
+await step('MODEL-2-1: loading the company reads no agent file; the Organisation page reads them once, through the blob cache', async () => {
+  Object.assign(agentReads, { blobs: 0, contents: 0 }); // count from here: the other page is idle on the Overview
+  const p = await freshPage('#overview');
+  try {
+    await p.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+    await p.waitForTimeout(500);
+    assert.deepEqual(agentReads, { blobs: 0, contents: 0 }, 'load() reads no agent file');
+    await p.getByRole('link', { name: 'Organisation' }).click();
+    await memberRow(p, 'Test Engineer').getByText('Opus (strongest)').waitFor();
+    assert.equal(agentReads.contents, 0, 'read as blobs (the blob cache), not through the contents API');
+    assert.ok(agentReads.blobs > 0);
+    const n = agentReads.blobs;
+    await p.getByRole('link', { name: 'Overview' }).click();
+    await p.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+    await p.getByRole('link', { name: 'Organisation' }).click();
+    await memberRow(p, 'Developer').getByText('Sonnet', { exact: true }).waitFor();
+    await p.waitForTimeout(300);
+    assert.equal(agentReads.blobs, n, 'the second visit reads them from the cache');
+  } finally { await p.context().close(); }
+});
+
+await step('MODEL-4-1 / MODEL-2-2: the Organisation page shows the real models, and the Chief of Staff runs on your session\'s', async () => {
+  await page.goto(URL0 + '#organisation'); await page.reload();
+  await page.getByRole('heading', { name: 'Organisation', level: 1 }).waitFor();
+  for (const [title, label] of [['Test Engineer', 'Opus (strongest)'], ['Developer', 'Sonnet'], ['Tools & Open-Source Scout', 'Haiku (light)'],
+    ['Software Architect', 'Opus (strongest)'], ['Product Owner', 'Sonnet']]) {
+    const row = memberRow(page, title);
+    await row.getByText(label, { exact: true }).waitFor({ timeout: 10000 });
+    for (const other of ['Opus (strongest)', 'Sonnet', 'Haiku (light)'].filter(x => x !== label)) assert.equal(await row.getByText(other, { exact: true }).count(), 0, `${title}: only ${label}`);
+  }
+  await execCard(page).getByText("Your session's model").waitFor();
+  // MODEL-3-1: the agent added earlier in this run (Data Analyst) was written with model: sonnet.
+  assert.match(textAt('main', '.claude/agents/data-analyst.md'), /^---\n[\s\S]*?\nmodel: sonnet\n[\s\S]*?---\n/);
+  await page.screenshot({ path: join(SHOTS, 'organisation-models.png'), fullPage: true });
+});
+
+await step('MODEL-2-2: a missing agent file shows "—", and inherit shows "Same as your session"', async () => {
+  const keep = { brand: textAt('main', '.claude/agents/brand-reviewer.md'), script: textAt('main', '.claude/agents/scriptwriter.md') };
+  branchFrom('main', 'main', { '.claude/agents/brand-reviewer.md': null,
+    '.claude/agents/scriptwriter.md': keep.script.replace(/^model: .*$/m, 'model: inherit') }, 'someone else');
+  const p = await freshPage('#organisation');
+  try {
+    await memberRow(p, 'Scriptwriter').getByText('Same as your session', { exact: true }).waitFor({ timeout: 10000 });
+    await memberRow(p, 'Brand & Content Reviewer').getByText('—', { exact: true }).waitFor({ timeout: 10000 });
+    await memberRow(p, 'Video Producer').getByText('Sonnet', { exact: true }).waitFor();
+  } finally {
+    await p.context().close();
+    branchFrom('main', 'main', { '.claude/agents/brand-reviewer.md': keep.brand, '.claude/agents/scriptwriter.md': keep.script }, 'restore');
+  }
+});
+
+await step('MODEL-2-3: "Why these models" opens the Models section of docs/process.md in the app', async () => {
+  await page.goto(URL0 + '#organisation'); await page.reload();
+  const link = page.getByRole('link', { name: 'Why these models', exact: true });
+  await link.waitFor();
+  const href = await link.getAttribute('href');
+  assert.match(href, /^#doc\?/, 'opens in the app\'s document reader');
+  const q = new URLSearchParams(href.slice(5));
+  assert.equal(q.get('p'), 'docs/process.md');
+  assert.equal((q.get('b') || 'main'), 'main');
+  assert.match(q.get('h') || '', /^models$/i);
+  await link.click();
+  const h = page.getByRole('heading', { name: 'Models', exact: true, level: 2 });
+  await h.waitFor();
+  await page.waitForTimeout(300);
+  const top = await h.evaluate(n => n.getBoundingClientRect().top);
+  assert.ok(top >= -5 && top < 900, `scrolled to the Models section (top ${top}px)`);
 });
 
 await step('phone layout', async () => {

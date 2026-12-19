@@ -119,7 +119,7 @@ test('renderTemplate and setFactoryFields', () => {
 
 test('agentMarkdown writes valid frontmatter', () => {
   const md = agentMarkdown({ id: 'data-analyst', title: 'Data Analyst', description: 'Use for\nmetrics.', tools: ['Read', 'Grep'], department: 'Product', mission: 'Know users.', instructions: '' });
-  assert.match(md, /^---\nname: data-analyst\ndescription: Use for metrics\.\ntools: Read, Grep\nmodel: inherit\n---\n/);
+  assert.match(md, /^---\nname: data-analyst\ndescription: Use for metrics\.\ntools: Read, Grep\nmodel: [a-z]+\n---\n/); // which model: MODEL-3-1 in models.test.js
   assert.match(md, /You are the Data Analyst in the Product department/);
 });
 
