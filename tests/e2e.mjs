@@ -1306,6 +1306,76 @@ await step('MODEL-2-3: "Why these models" opens the Models section of docs/proce
   assert.ok(top >= -5 && top < 900, `scrolled to the Models section (top ${top}px)`);
 });
 
+// MODE-5-2: a company/modes.json that can't be used is reported, the built-in modes are shown, and saving asks before
+// replacing it. window.confirm is answered per case here (Cancel, then OK), so this page drops the usual "accept all".
+await step('MODE-5-2: an unreadable modes.json is reported, the built-in modes are shown, and replacing it asks first', async () => {
+  const { BUILT_IN_MODES } = await import('../js/modes.js');
+  const { validateModes } = await import('../js/model.js');
+  const broken = '{ "modes": [ { "id": "full", "name": "Full company"\n'; // not JSON
+  const invalid = JSON.stringify({ modes: [{ id: 'full', name: 'Fully on', about: 'Everyone.', departments: { executive: false, product: true } }] }, null, 2) + '\n'; // fails validateModes
+  for (const [what, text, answer] of [['not JSON', broken, 'dismiss'], ['fails the checks', invalid, 'accept']]) {
+    branchFrom('main', 'main', { 'company/modes.json': text }, `someone else: modes.json ${what}`);
+    const p = await freshPage('#organisation');
+    const asked = [];
+    p.removeAllListeners('dialog');
+    p.on('dialog', d => { asked.push(d.message()); return answer === 'accept' ? d.accept() : d.dismiss(); });
+    try {
+      const modes = modesSection(p);
+      await modes.waitFor();
+      await modes.getByText(/company\/modes\.json (can't|cannot|could not) be (read|used)/i).first().waitFor({ timeout: 10000 });
+      for (const m of BUILT_IN_MODES) {
+        const card = modeCard(p, m.name);
+        await card.waitFor();
+        assert.ok((await card.innerText()).includes(m.about), `${what}: the built-in ${m.name} is shown`);
+      }
+      assert.equal(await modeCard(p, 'Fully on').count(), 0, `${what}: the unusable file's modes are not offered`);
+      await p.getByRole('button', { name: 'Edit modes' }).click();
+      await p.getByLabel('Name', { exact: true }).first().waitFor();
+      const ed = (await p.getByRole('dialog').isVisible()) ? p.getByRole('dialog') : modes;
+      const commits = calls.length;
+      await ed.getByRole('button', { name: /^Save/ }).click();
+      await until(() => asked.length > 0, `${what}: saving asks before replacing the file`);
+      assert.match(asked[0], /modes\.json/, asked[0]);
+      assert.match(asked[0], /replace|overwrite/i, asked[0]);
+      if (answer === 'dismiss') {
+        await p.waitForTimeout(500);
+        assert.equal(calls.slice(commits).filter(c => c[0] === 'commit').length, 0, 'Cancel commits nothing');
+        assert.equal(textAt('main', 'company/modes.json'), text, 'the team\'s file is kept');
+      } else {
+        await until(() => textAt('main', 'company/modes.json') !== text, 'OK replaces the file');
+        const saved = JSON.parse(textAt('main', 'company/modes.json'));
+        assert.deepEqual(saved.modes.map(m => m.name), BUILT_IN_MODES.map(m => m.name), 'with the built-in modes');
+        assert.deepEqual(validateModes(saved, JSON.parse(textAt('main', 'company/org.json'))), []);
+      }
+    } finally { await p.context().close(); }
+  }
+});
+
+await step('MODE-5-3: mode names without Latin letters get valid, unique ids', async () => {
+  const { validateModes } = await import('../js/model.js');
+  const p = await freshPage('#organisation');
+  try {
+    await modesSection(p).waitFor();
+    await p.getByRole('button', { name: 'Edit modes' }).click();
+    await p.getByLabel('Name', { exact: true }).first().waitFor();
+    const ed = (await p.getByRole('dialog').isVisible()) ? p.getByRole('dialog') : modesSection(p);
+    const names = ed.getByLabel('Name', { exact: true });
+    for (const n of ['変更', 'Изменение']) {
+      await ed.getByRole('button', { name: 'Add mode' }).click();
+      await names.last().fill(n);
+    }
+    const before = textAt('main', 'company/modes.json');
+    await ed.getByRole('button', { name: /^Save/ }).click();
+    await until(() => textAt('main', 'company/modes.json') !== before, 'the modes are saved');
+    const saved = JSON.parse(textAt('main', 'company/modes.json'));
+    const added = saved.modes.slice(-2);
+    assert.deepEqual(added.map(m => m.name), ['変更', 'Изменение']);
+    for (const m of added) assert.match(m.id, /^mode(-[0-9]+)?$/, `${m.name}: a generic mode id, not "${m.id}"`);
+    assert.equal(new Set(saved.modes.map(m => m.id)).size, saved.modes.length, 'ids are unique');
+    assert.deepEqual(validateModes(saved, JSON.parse(textAt('main', 'company/org.json'))), []);
+  } finally { await p.context().close(); }
+});
+
 await step('phone layout', async () => {
   const phone = await newPage({ ...devices['Pixel 7'] });
   await phone.goto(URL0);

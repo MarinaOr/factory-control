@@ -10,14 +10,15 @@
 //     applyMode(org, mode) → a new org; never changes `org`. A listed department gets active: false when off; when on it
 //       is active (a department that had no `active` key keeps none, so org.json stays as it was). Members keep their
 //       own flags. `executive` is never turned off.
-//     currentMode(org, modes) → the first mode whose listed departments all match org.json, or null ("Custom")
+//     currentMode(org, modes) → the first mode that lists departments and whose listed departments all match org.json,
+//       or null ("Custom"). A mode listing none is never current (MODE-5-3).
 //     modeImpact(org, nextOrg, workflows, rules) → { silenced, backOn, effects }
 //       workflows: workflows.json ({ workflows: [...] }); rules: workflow-rules.json
 //       silenced: [{ dept, name, steps }], one per department active in org and off in nextOrg. steps: the agent steps
 //         this switch silences in part or whole, each { workflow, workflowName, step, stepName, agents, whole, outcome }
 //         agents: its silenced agent ids; whole: every agent of the step is silenced (in nextOrg, own flags included);
-//         outcome: 'stops here' (a whole step in rules.required or with a skip_rules never_agent) or
-//         'skipped and reported' (any other: a whole optional step, or the silenced part of a step others still do).
+//         outcome: 'stops here' (a step in rules.required, or one where a skip_rules never_agent is off: MODE-5-1) or
+//         'skipped and reported' (any other: an optional step whose never-skipped agents, if any, stay on).
 //       backOn: [{ dept, name }], departments off in org and on in nextOrg.
 //       effects: [line], the fixed company-wide lines of MODE-2-2.
 import { test } from 'node:test';
@@ -244,4 +245,50 @@ test('MODE-4-3: the README describes department modes', () => {
   assert.match(readme, /\bmodes?\b/i);
   assert.match(readme, /Just build software/);
   assert.match(readme, /company\/modes\.json/);
+});
+
+// ---------- MODE-5 review round 2 ----------
+
+test('MODE-5-1: with Quality & Compliance off, every step that needs a never-skipped agent stops, even with others still on it', NEEDS, () => {
+  const { org, workflows, rules } = real();
+  const impact = modeImpact(org, applyMode(org, { id: 'no-qa', name: 'No QA', about: '', departments: { quality: false } }), workflows, rules);
+  const evidence = find(impact, 'readiness', 'evidence');
+  assert.ok(evidence, 'readiness › evidence is listed');
+  assert.equal(evidence.whole, false, 'fixture check: the product owner and others are still on it');
+  assert.equal(evidence.outcome, 'stops here', 'the test audit, code review and compliance evidence are never skipped');
+  for (const [w, s] of [['release', 'groundwork'], ['internal-alpha', 'prepare'], ['release', 'audits'], ['design', 'compliance']]) {
+    const x = find(impact, w, s);
+    assert.ok(x, `${w} › ${s} is listed`);
+    assert.equal(x.outcome, 'stops here', `${w} › ${s}: the compliance officer, test auditor or code reviewer is off`);
+  }
+  assert.ok(allSteps(impact).every(s => s.outcome === 'stops here'), `every step quality takes part in stops: ${allSteps(impact).filter(s => s.outcome !== 'stops here').map(s => `${s.workflow} › ${s.step}`).join(', ')}`);
+});
+
+test('MODE-5-1: a never-skipped agent still on keeps the step "skipped and reported" for the others', NEEDS, () => {
+  const { org, workflows, rules } = real();
+  const impact = modeImpact(org, applyMode(org, { id: 'm', name: 'M', about: '', departments: { marketing: false } }), workflows, rules);
+  for (const [w, s] of [['release', 'groundwork'], ['internal-alpha', 'prepare'], ['readiness', 'evidence']]) {
+    const x = find(impact, w, s);
+    assert.ok(x, `${w} › ${s} is listed (the market analyst is off)`);
+    assert.equal(x.outcome, 'skipped and reported', `${w} › ${s}: the compliance officer is still on`);
+  }
+});
+
+test('MODE-5-1: a required step stops when any of its agents is off', () => {
+  const org = { departments: [{ id: 'executive', name: 'Executive', members: [] },
+    { id: 'a', name: 'A', members: [{ id: 'one', kind: 'agent' }] }, { id: 'b', name: 'B', members: [{ id: 'two', kind: 'agent' }] }] };
+  const workflows = { workflows: [{ id: 'w', name: 'Work', steps: [{ id: 'must', name: 'Must happen', kind: 'agents', agents: ['one', 'two'] },
+    { id: 'may', name: 'May happen', kind: 'agents', agents: ['one', 'two'] }] }] };
+  const rules = { required: [{ workflow: 'w', step: 'must', kind: 'agents' }], skip_rules: { never_agents: [] } };
+  const impact = modeImpact(org, applyMode(org, { id: 'x', name: 'X', about: '', departments: { a: false } }), workflows, rules);
+  assert.deepEqual([find(impact, 'w', 'must')?.outcome, find(impact, 'w', 'must')?.whole], ['stops here', false]);
+  assert.equal(find(impact, 'w', 'may')?.outcome, 'skipped and reported');
+});
+
+test('MODE-5-3: a mode that lists no departments is never the current mode', NEEDS, () => {
+  const { org } = real();
+  const empty = { id: 'empty', name: 'Empty', about: '', departments: {} };
+  assert.equal(currentMode(org, [empty]), null, 'Custom, not "Empty"');
+  assert.equal(currentMode(org, [empty, ...builtIn()])?.id, 'full', 'the next mode that matches');
+  assert.equal(currentMode(applyMode(org, mode('build')), [{ ...empty, departments: undefined }, ...builtIn()])?.id, 'build');
 });
