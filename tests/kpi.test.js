@@ -391,7 +391,7 @@ test('KPI-4-1: with no skip_rules nothing changes', RULES, () => {
 
 test('KPI-5-3: the service worker caches a new version that includes js/kpi.js', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const CACHE = 'factory-control-v8';/); // v8 since MODE-4-3 (department modes)
+  assert.match(sw, /const CACHE = 'factory-control-v9';/); // v9 since TH-1-3 (the emerald look)
   const shell = (/const SHELL = \[([\s\S]*?)\];/.exec(sw) || [])[1] || '';
   assert.match(shell, /'(\.\/)?js\/kpi\.js'/);
 });

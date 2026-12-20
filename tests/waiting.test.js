@@ -28,16 +28,16 @@ const texts = items => items.map(i => i.text);
 test('MF-5-1: (a) a product with open questions asks the CEO to answer them, linking to the product', () => {
   const items = waitingItems([tidy({ questions: [Q('Q-001', true), Q('Q-002')] })], [], []);
   assert.equal(items.length, 1);
-  assert.match(items[0].text, /^Answer 2 questions for Tidy Tasks\b/);
-  assert.match(items[0].text, /\b1 blocking\b/, 'the title says how many are blocking');
-  assert.equal(items[0].href, '#product-tidy-tasks');
+  assert.match(items[0].text, /^Tidy Tasks: 2 questions for you\b/); // TH-2-27 wording
+  assert.match(items[0].text, /\(1 blocks the work\)/, 'the title says how many are blocking');
+  assert.equal(items[0].href, '#questions?product=tidy-tasks', 'TH-2-27: to the Questions screen, filtered');
   assert.equal(items[0].product.slug, 'tidy-tasks');
 });
 
 test('MF-5-1: (a) one question reads in the singular and non-blocking questions count too', () => {
   const [one] = waitingItems([tidy({ questions: [Q('Q-003')] })], [], []);
-  assert.match(one.text, /^Answer 1 question for Tidy Tasks\b/);
-  assert.doesNotMatch(one.text, /\b[1-9]\d* blocking\b/);
+  assert.match(one.text, /^Tidy Tasks: 1 question for you\b/);
+  assert.doesNotMatch(one.text, /blocks? the work/);
   assert.deepEqual(waitingItems([tidy({ questions: [] })], [], []), [], 'no questions, no item');
 });
 
@@ -111,7 +111,7 @@ test('MF-5-1: one list with everything, gates, final cuts and proposals included
   const t = texts(items);
   assert.equal(items.length, 7, t.join('\n'));
   for (const re of [/^Recipe Planner: approve gate G1$/, /^Video launch-teaser: approve the final cut$/, /^P-001 \(finance\): Keep CI on the free tier$/,
-    /^Answer 1 question for Tidy Tasks/, /^Approve the backlog for Tidy Tasks$/, /how-to-share.*script|script.*how-to-share/i, /^Reply to the team: /]) {
+    /^Tidy Tasks: 1 question for you/, /^Approve the backlog for Tidy Tasks$/, /how-to-share.*script|script.*how-to-share/i, /^Reply to the team: /]) {
     assert.ok(t.some(x => re.test(x)), `${re} in:\n${t.join('\n')}`);
   }
 });

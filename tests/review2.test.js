@@ -133,9 +133,9 @@ test('MF-9-3: a question with an open answer command drops out of the questions 
   const p = tidy({ questions: [Q('Q-001', true), Q('Q-002')] });
   const items = waitingItems([p], [], [], { commands: [answer(12, 'tidy-tasks', 'Q-001')], login: 'ceo' });
   assert.deepEqual(texts(items).length, 1, texts(items).join('\n'));
-  assert.match(items[0].text, /^Answer 1 question for Tidy Tasks\b/, 'only Q-002 is left to answer');
-  assert.doesNotMatch(items[0].text, /\b\d+ blocking\b/, 'the blocking question was answered');
-  assert.equal(items[0].href, '#product-tidy-tasks');
+  assert.match(items[0].text, /^Tidy Tasks: 1 question for you\b/, 'only Q-002 is left to answer'); // TH-2-27 wording
+  assert.doesNotMatch(items[0].text, /blocks? the work/, 'the blocking question was answered');
+  assert.equal(items[0].href, '#questions?product=tidy-tasks');
 });
 
 test('MF-9-3: when every open question has an answer sent, the questions item goes', () => {
@@ -148,7 +148,7 @@ test('MF-9-3: a closed answer command, or one for another product, does not coun
   const p = tidy({ questions: [Q('Q-001', true)] });
   for (const c of [answer(12, 'tidy-tasks', 'Q-001', 'closed'), answer(13, 'budget-buddy', 'Q-001'), answer(14, 'tidy-tasks', 'Q-0011')]) {
     const items = waitingItems([p], [], [], { commands: [c], login: 'ceo' });
-    assert.deepEqual(texts(items).filter(t => /^Answer /.test(t)), ['Answer 1 question for Tidy Tasks (1 blocking)'], `${c.title} (${c.state})`);
+    assert.deepEqual(texts(items).filter(t => /question/.test(t)), ['Tidy Tasks: 1 question for you (1 blocks the work)'], `${c.title} (${c.state})`);
   }
 });
 
