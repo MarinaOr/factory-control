@@ -1787,6 +1787,17 @@ await step('TH-2-12 / TH-2-14 / QS-3-1: on a phone, five equal tabs and a More m
     await phone.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
     await phone.goto(URL0 + '#overview'); await phone.reload();
     await phone.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+    await synced(phone);
+    // TH-2-14: by now every open item is answered or replied to (Q-001's answer is sent, #3 has the CEO's reply): no badge.
+    const plain = phone.locator('#tabs').getByRole('link', { name: 'Questions', exact: true });
+    assert.ok(await plain.isVisible(), 'nothing open: the tab is named just "Questions"');
+    assert.equal(await plain.locator('[aria-hidden="true"]').evaluateAll(ns => ns.filter(n => n.checkVisibility()).length), 0, 'and shows no badge');
+    // One conversation that waits for the CEO, so the badge shows.
+    issues.unshift({ number: 96, title: '[factory] Next step for budget-buddy', body: 'Run the /factory skill for budget-buddy.', state: 'open', labels: [{ name: 'factory-command' }],
+      user: { login: 'ceo' }, comments: 1, created_at: '2026-12-17T09:00:00Z', updated_at: '2026-12-17T09:20:00Z', html_url: 'https://github.com/o/Factory/issues/96' });
+    comments.set(96, [{ user: { login: 'claude[bot]' }, body: 'Question 1: split by income or equally? (a) by income (b) equally. Recommendation: (b).', updated_at: '2026-12-17T09:20:00Z' }]);
+    await phone.reload();
+    await phone.locator('#tabs').getByRole('link', { name: 'Questions, 1 open', exact: true }).waitFor({ timeout: 15000 });
     const tabs = await phone.evaluate(() => [...document.querySelectorAll('#tabs a, #tabs button')].filter(n => !n.closest('#more-menu') && n.checkVisibility())
       .map(n => ({ name: /^[A-Za-z]+/.exec(n.textContent.trim())[0], w: n.getBoundingClientRect().width })));
     assert.deepEqual(tabs.map(t => t.name), ['Overview', 'Questions', 'Projects', 'Team', 'More']);
@@ -1834,7 +1845,11 @@ await step('TH-2-12 / TH-2-14 / QS-3-1: on a phone, five equal tabs and a More m
     wide = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     assert.ok(wide <= 0, `Questions: no sideways scrolling (overflow ${wide}px)`);
     await phone.screenshot({ path: join(SHOTS, 'phone-questions.png'), fullPage: true });
-  } finally { await phone.context().close(); }
+  } finally {
+    await phone.context().close();
+    const i = issues.findIndex(x => x.number === 96); if (i >= 0) issues.splice(i, 1);
+    comments.delete(96);
+  }
 });
 
 await step('phone layout', async () => {
