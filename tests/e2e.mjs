@@ -133,6 +133,8 @@ const calls = [];
 const failBlobs = new Set(), slow = { trees: 0, metrics: 0 };
 // KPI-2-4: when the runs file was sent (how many times).
 const metricsReads = { served: 0 };
+// MODEL-2-1: reads of the agent files on main (.claude/agents/<id>.md), as blobs or through the contents API.
+const agentReads = { blobs: 0, contents: 0 };
 
 // A list as GitHub pages it (MF-9-6): per_page (default 30, at most 100) and page (from 1), oldest first, with a Link header
 // naming the next, last, first and prev pages.
@@ -234,6 +236,9 @@ async function newPage(opts) {
     const metrics = /factory-metrics/.test(decodeURIComponent(u.pathname)) || u.pathname.endsWith(`/git/blobs/${runsBlob}`);
     if (slow.metrics && metrics) await new Promise(r => setTimeout(r, slow.metrics));
     if (u.pathname.endsWith(`/git/blobs/${runsBlob}`)) metricsReads.served++;
+    if (decodeURIComponent(u.pathname).includes('/contents/.claude/agents/')) agentReads.contents++;
+    const blob = /\/git\/blobs\/([0-9a-f]+)$/.exec(u.pathname)?.[1];
+    if (blob && [...filesAt('main')].some(([p, s]) => s === blob && p.startsWith('.claude/agents/'))) agentReads.blobs++;
     const [status, json, headers = {}] = api(req.method(), u.pathname, u.searchParams, req.postData() ? JSON.parse(req.postData()) : null);
     await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(json),
       headers: { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'ETag, Link, X-GitHub-Request-Id', ...headers } });
@@ -1032,6 +1037,343 @@ await step('MF-6-2: when a product cannot be read, every section and the board s
     await p2.context().close();
     failBlobs.clear();
   }
+});
+
+// MODE-3 / MODE-4-2: department modes on the Organisation page, starting without company/modes.json: the built-in
+// modes are offered. Locators: the "Modes" section is a <section> with the h2 "Modes"; each mode is a .card with its
+// name as h3 and a "Switch to this mode" button; the current mode reads "Current mode: <name>" (or "Custom").
+// The mode editor ("Edit modes") has, per mode in order, inputs labelled "Name" and "About", one switch or checkbox per
+// department labelled with its name, and a button starting "Delete"; then "Add mode" and a button starting "Save".
+const modesSection = pg => pg.locator('section', { has: pg.getByRole('heading', { name: 'Modes', exact: true, level: 2 }) });
+const modeCard = (pg, name) => modesSection(pg).locator('.card', { has: pg.getByRole('heading', { name, exact: true, level: 3 }) });
+const BUILD_MSG = 'chore(company): CEO switches to mode Just build software (Factory Control)';
+const OFF = ['marketing', 'studio', 'finance', 'bizdev'];
+const notes = []; // window.alert / window.confirm messages, if the app uses them for MODE-3-3
+const onDialog = d => notes.push(d.message());
+
+await step('MODE-3-1: the Organisation page shows the modes and the current one', async () => {
+  const { BUILT_IN_MODES } = await import('../js/modes.js');
+  // MODE-1-2: a Factory without company/modes.json is offered the built-in modes (Factory itself has had one since MODE-5).
+  if (filesAt('main').has('company/modes.json')) branchFrom('main', 'main', { 'company/modes.json': null }, 'a Factory without modes.json');
+  await page.goto(URL0 + '#organisation'); await page.reload();
+  const modes = modesSection(page);
+  await modes.waitFor();
+  await modes.getByText(/Current mode:\s*Full company/).waitFor(); // only member flags differ from all-on: departments decide
+  const org = JSON.parse(textAt('main', 'company/org.json'));
+  const name = id => org.departments.find(d => d.id === id).name;
+  for (const m of BUILT_IN_MODES) {
+    const card = modeCard(page, m.name);
+    await card.waitFor();
+    const text = await card.innerText();
+    assert.ok(text.includes(m.about), `${m.name} shows its about text`);
+    for (const id of Object.keys(m.departments).filter(id => id !== 'executive')) assert.ok(text.includes(name(id)), `${m.name} names ${name(id)}`);
+    await card.getByRole('button', { name: 'Switch to this mode' }).waitFor();
+  }
+  assert.match(await modeCard(page, 'Just build software').innerText(), /\boff\b/i, 'says which departments are off');
+  const h = await modes.locator('.card h3').allInnerTexts();
+  assert.deepEqual(h.slice(0, 3), ['Full company', 'Just build software', 'Launch']);
+  await page.screenshot({ path: join(SHOTS, 'modes.png'), fullPage: true });
+});
+
+await step('MODE-3-3: unsaved organisation edits block switching', async () => {
+  const commits = calls.length;
+  page.on('dialog', onDialog);
+  try {
+    await page.getByRole('switch', { name: 'Developer active', exact: true }).click();
+    await page.getByText('Unsaved changes to the organisation').waitFor();
+    await modeCard(page, 'Just build software').getByRole('button', { name: 'Switch to this mode' }).click();
+    const said = /\b(save|discard)\b[^.]{0,40}\b(or|and)\b[^.]{0,10}\b(save|discard)\b/i; // "save or discard them first"
+    await page.waitForTimeout(300);
+    if (!notes.some(n => said.test(n))) await page.getByText(said).first().waitFor();
+    assert.equal(await page.getByRole('dialog').getByRole('button', { name: 'Switch', exact: true }).count(), 0, 'no switch is offered');
+    await page.waitForTimeout(300);
+    assert.equal(calls.slice(commits).filter(c => c[0] === 'commit').length, 0, 'nothing committed');
+  } finally { page.off('dialog', onDialog); }
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Discard' }).click();
+  assert.equal(await page.getByText('Unsaved changes to the organisation').count(), 0);
+});
+
+await step('MODE-3-2: switching to a mode refuses a stale org.json', async () => {
+  const theirs = textAt('main', 'company/org.json').replace(/\n$/, '\n\n'); // someone else saved org.json since the page loaded
+  branchFrom('main', 'main', { 'company/org.json': theirs }, 'someone else');
+  await modeCard(page, 'Just build software').getByRole('button', { name: 'Switch to this mode' }).click();
+  const dlg = page.getByRole('dialog');
+  await dlg.getByRole('button', { name: 'Switch', exact: true }).click();
+  await page.getByText(/Someone changed the organisation/).first().waitFor();
+  assert.equal(textAt('main', 'company/org.json'), theirs, 'theirs is kept');
+  assert.ok(!calls.some(c => c[0] === 'commit' && c[2] === BUILD_MSG), 'not switched');
+  if (await dlg.isVisible()) await dlg.getByRole('button', { name: 'Cancel', exact: true }).click();
+});
+
+let orgBefore;
+await step('MODE-3-2 / MODE-4-2: "Just build software" previews what stops, then switches in one commit', async () => {
+  await page.goto(URL0 + '#organisation'); await page.reload();
+  await modesSection(page).waitFor();
+  orgBefore = textAt('main', 'company/org.json');
+  const before = JSON.parse(orgBefore), name = id => before.departments.find(d => d.id === id).name;
+  const open = async () => { await modeCard(page, 'Just build software').getByRole('button', { name: 'Switch to this mode' }).click(); await page.getByRole('dialog').waitFor(); };
+  await open();
+  const dlg = page.getByRole('dialog');
+  await dlg.getByText('Videos pause').waitFor();
+  const text = await dlg.innerText();
+  for (const s of [...OFF.map(name), 'No cost notes: anything that costs money waits for you without one (rule 10)', 'The monthly KPI review stops before its proposals',
+    'Ask Claude changes that need a design stop and tell you', 'Videos pause', 'Monthly KPI review', 'Propose fixes', 'Discover', 'Draft the PRD and market view', 'skipped and reported']) {
+    assert.ok(text.includes(s), `the preview says "${s}":\n${text}`);
+  }
+  assert.doesNotMatch(text, /stops here/, 'nothing protected stops: Quality & Compliance stays on');
+  assert.doesNotMatch(text, /Building stops/);
+  await page.screenshot({ path: join(SHOTS, 'modes-preview.png'), fullPage: true });
+  await dlg.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.waitForTimeout(300);
+  assert.equal(textAt('main', 'company/org.json'), orgBefore, 'Cancel changes nothing');
+  await open();
+  const commits = calls.length;
+  await page.getByRole('dialog').getByRole('button', { name: 'Switch', exact: true }).click();
+  await until(() => calls.some(c => c[0] === 'commit' && c[1] === 'main' && c[2] === BUILD_MSG), 'the switch is committed');
+  assert.equal(calls.slice(commits).filter(c => c[0] === 'commit').length, 1, 'one commit');
+  const after = JSON.parse(textAt('main', 'company/org.json'));
+  const { departments: dBefore, ...restBefore } = before, { departments: dAfter, ...restAfter } = after;
+  assert.deepEqual(restAfter, restBefore, 'the rest of org.json is unchanged');
+  assert.deepEqual(dAfter.map(d => d.id), dBefore.map(d => d.id));
+  for (const d of dBefore) {
+    const a = dAfter.find(x => x.id === d.id);
+    if (OFF.includes(d.id)) {
+      assert.equal(a.active, false, `${d.id} is off`);
+      const { active: _a, ...ra } = a, { active: _b, ...rb } = d;
+      assert.deepEqual(ra, rb, `${d.id}: only active changed (members keep their flags)`);
+    } else assert.deepEqual(a, d, `${d.id} is unchanged`);
+  }
+  await modesSection(page).getByText(/Current mode:\s*Just build software/).waitFor({ timeout: 10000 });
+  await page.locator('.card.off', { has: page.getByRole('heading', { name: name('studio'), exact: true }) }).waitFor();
+});
+
+await step('MODE-3-5: the Overview shows the mode next to the stage, linking to the modes', async () => {
+  await page.getByRole('link', { name: 'Overview' }).click();
+  await page.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+  const pill = page.getByRole('link', { name: 'Mode: Just build software', exact: true });
+  await pill.waitFor();
+  assert.match(await pill.getAttribute('href'), /^#organisation/);
+  await page.screenshot({ path: join(SHOTS, 'overview-mode.png') });
+  await pill.click();
+  await modesSection(page).waitFor();
+});
+
+let modesScope;
+const openEditor = async () => {
+  if (!(await page.getByLabel('Name', { exact: true }).count())) await page.getByRole('button', { name: 'Edit modes' }).click();
+  await page.getByLabel('Name', { exact: true }).first().waitFor();
+  modesScope = (await page.getByRole('dialog').isVisible()) ? page.getByRole('dialog') : modesSection(page);
+  return modesScope;
+};
+await step('MODE-3-4 / MODE-4-2: edit modes: rename, about text, a department, add and delete; an empty name is refused', async () => {
+  const { BUILT_IN_MODES } = await import('../js/modes.js');
+  const { validateModes } = await import('../js/model.js');
+  const ed = await openEditor();
+  const names = ed.getByLabel('Name', { exact: true }), abouts = ed.getByLabel('About', { exact: true });
+  assert.deepEqual(await Promise.all([0, 1, 2].map(i => names.nth(i).inputValue())), ['Full company', 'Just build software', 'Launch']);
+  await names.nth(2).fill('Launch week');
+  await abouts.nth(2).fill('Ship the release and tell people about it.');
+  await ed.getByLabel('Design', { exact: true }).nth(2).click(); // Launch: design was off
+  await ed.getByRole('button', { name: 'Add mode' }).click();
+  assert.equal(await names.count(), 4, 'a new mode');
+  const commits = calls.length;
+  await ed.getByRole('button', { name: /^Save/ }).click(); // its name is still empty
+  await page.getByText(/\bname\b.{3,}|.{3,}\bname\b/i).first().waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(calls.slice(commits).filter(c => c[0] === 'commit').length, 0, 'an empty name is not saved');
+  assert.ok(!filesAt('main').has('company/modes.json'));
+  await names.last().fill('Release only');
+  await abouts.last().fill('Engineering and quality ship; nobody else runs.');
+  await ed.getByRole('button', { name: 'Add mode' }).click();
+  await names.last().fill('Scratch');
+  await ed.getByRole('button', { name: /^Delete/ }).last().click(); // deletes Scratch
+  assert.equal(await names.count(), 4, 'Scratch is deleted');
+  await ed.getByRole('button', { name: /^Save/ }).click();
+  await until(() => filesAt('main').has('company/modes.json'), 'company/modes.json is committed');
+  const saved = JSON.parse(textAt('main', 'company/modes.json'));
+  assert.deepEqual(saved.modes.map(m => m.name), ['Full company', 'Just build software', 'Launch week', 'Release only']);
+  const launch = saved.modes[2], built = BUILT_IN_MODES.find(m => m.id === 'launch');
+  assert.equal(launch.id, 'launch', 'renaming keeps the id');
+  assert.equal(launch.about, 'Ship the release and tell people about it.');
+  assert.deepEqual(launch.departments, { ...built.departments, design: true });
+  assert.deepEqual(saved.modes.slice(0, 2), JSON.parse(JSON.stringify(BUILT_IN_MODES.slice(0, 2))), 'the others are the built-in ones');
+  assert.match(saved.modes[3].id, /^[a-z0-9]+(-[a-z0-9]+)*$/);
+  assert.equal(new Set(saved.modes.map(m => m.id)).size, 4);
+  assert.deepEqual(validateModes(saved, JSON.parse(textAt('main', 'company/org.json'))), []);
+  assert.equal(calls.slice(commits).filter(c => c[0] === 'commit').length, 1, 'one commit');
+  await page.screenshot({ path: join(SHOTS, 'modes-edit.png'), fullPage: true });
+});
+
+await step('MODE-3-4 / MODE-4-2: a stale modes.json is refused, and the edit is kept', async () => {
+  await page.waitForFunction(() => /^Updated/.test(document.getElementById('sync').textContent));
+  const mine = JSON.parse(textAt('main', 'company/modes.json'));
+  mine.modes[0].about = 'Everyone works (changed by someone else).';
+  const theirs = JSON.stringify(mine, null, 2) + '\n';
+  branchFrom('main', 'main', { 'company/modes.json': theirs }, 'someone else');
+  const ed = await openEditor();
+  const names = ed.getByLabel('Name', { exact: true });
+  await names.last().fill('Release');
+  await ed.getByRole('button', { name: /^Save/ }).click();
+  await page.getByText(/Someone changed/).first().waitFor();
+  assert.equal(textAt('main', 'company/modes.json'), theirs, 'theirs is kept');
+  assert.equal(await names.last().inputValue(), 'Release', 'the CEO\'s edit is kept');
+  // Leave the company as the later steps expect it: the organisation as before the switch.
+  branchFrom('main', 'main', { 'company/org.json': orgBefore }, 'restore');
+  await page.goto(URL0 + '#overview'); await page.reload();
+  await page.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+});
+
+// MODEL-2 / MODEL-4-1: each agent's model on the Organisation page, read lazily from .claude/agents/<id>.md.
+// A member row is the .member of its title; the Chief of Staff is in the executive card.
+const memberRow = (pg, title) => pg.locator('.member', { has: pg.getByText(title, { exact: true }) });
+const execCard = pg => pg.locator('.card', { has: pg.getByRole('heading', { name: 'Executive Office', exact: true, level: 3 }) });
+const freshPage = async hash => {
+  const p = await newPage({ viewport: { width: 1280, height: 900 } });
+  await p.goto(URL0);
+  await p.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+  await p.goto(URL0 + hash); await p.reload();
+  await p.waitForFunction(() => /^Updated/.test(document.getElementById('sync').textContent));
+  return p;
+};
+
+await step('MODEL-2-1: loading the company reads no agent file; the Organisation page reads them once, through the blob cache', async () => {
+  Object.assign(agentReads, { blobs: 0, contents: 0 }); // count from here: the other page is idle on the Overview
+  const p = await freshPage('#overview');
+  try {
+    await p.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+    await p.waitForTimeout(500);
+    assert.deepEqual(agentReads, { blobs: 0, contents: 0 }, 'load() reads no agent file');
+    await p.getByRole('link', { name: 'Organisation' }).click();
+    await memberRow(p, 'Test Engineer').getByText('Opus (strongest)').waitFor();
+    assert.equal(agentReads.contents, 0, 'read as blobs (the blob cache), not through the contents API');
+    assert.ok(agentReads.blobs > 0);
+    const n = agentReads.blobs;
+    await p.getByRole('link', { name: 'Overview' }).click();
+    await p.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+    await p.getByRole('link', { name: 'Organisation' }).click();
+    await memberRow(p, 'Developer').getByText('Sonnet', { exact: true }).waitFor();
+    await p.waitForTimeout(300);
+    assert.equal(agentReads.blobs, n, 'the second visit reads them from the cache');
+  } finally { await p.context().close(); }
+});
+
+await step('MODEL-4-1 / MODEL-2-2: the Organisation page shows the real models, and the Chief of Staff runs on your session\'s', async () => {
+  await page.goto(URL0 + '#organisation'); await page.reload();
+  await page.getByRole('heading', { name: 'Organisation', level: 1 }).waitFor();
+  for (const [title, label] of [['Test Engineer', 'Opus (strongest)'], ['Developer', 'Sonnet'], ['Tools & Open-Source Scout', 'Haiku (light)'],
+    ['Software Architect', 'Opus (strongest)'], ['Product Owner', 'Sonnet']]) {
+    const row = memberRow(page, title);
+    await row.getByText(label, { exact: true }).waitFor({ timeout: 10000 });
+    for (const other of ['Opus (strongest)', 'Sonnet', 'Haiku (light)'].filter(x => x !== label)) assert.equal(await row.getByText(other, { exact: true }).count(), 0, `${title}: only ${label}`);
+  }
+  await execCard(page).getByText("Your session's model").waitFor();
+  // MODEL-3-1: the agent added earlier in this run (Data Analyst) was written with model: sonnet.
+  assert.match(textAt('main', '.claude/agents/data-analyst.md'), /^---\n[\s\S]*?\nmodel: sonnet\n[\s\S]*?---\n/);
+  await page.screenshot({ path: join(SHOTS, 'organisation-models.png'), fullPage: true });
+});
+
+await step('MODEL-2-2: a missing agent file shows "—", and inherit shows "Same as your session"', async () => {
+  const keep = { brand: textAt('main', '.claude/agents/brand-reviewer.md'), script: textAt('main', '.claude/agents/scriptwriter.md') };
+  branchFrom('main', 'main', { '.claude/agents/brand-reviewer.md': null,
+    '.claude/agents/scriptwriter.md': keep.script.replace(/^model: .*$/m, 'model: inherit') }, 'someone else');
+  const p = await freshPage('#organisation');
+  try {
+    await memberRow(p, 'Scriptwriter').getByText('Same as your session', { exact: true }).waitFor({ timeout: 10000 });
+    await memberRow(p, 'Brand & Content Reviewer').getByText('—', { exact: true }).waitFor({ timeout: 10000 });
+    await memberRow(p, 'Video Producer').getByText('Sonnet', { exact: true }).waitFor();
+  } finally {
+    await p.context().close();
+    branchFrom('main', 'main', { '.claude/agents/brand-reviewer.md': keep.brand, '.claude/agents/scriptwriter.md': keep.script }, 'restore');
+  }
+});
+
+await step('MODEL-2-3: "Why these models" opens the Models section of docs/process.md in the app', async () => {
+  await page.goto(URL0 + '#organisation'); await page.reload();
+  const link = page.getByRole('link', { name: 'Why these models', exact: true });
+  await link.waitFor();
+  const href = await link.getAttribute('href');
+  assert.match(href, /^#doc\?/, 'opens in the app\'s document reader');
+  const q = new URLSearchParams(href.slice(5));
+  assert.equal(q.get('p'), 'docs/process.md');
+  assert.equal((q.get('b') || 'main'), 'main');
+  assert.match(q.get('h') || '', /^models$/i);
+  await link.click();
+  const h = page.getByRole('heading', { name: 'Models', exact: true, level: 2 });
+  await h.waitFor();
+  await page.waitForTimeout(300);
+  const top = await h.evaluate(n => n.getBoundingClientRect().top);
+  assert.ok(top >= -5 && top < 900, `scrolled to the Models section (top ${top}px)`);
+});
+
+// MODE-5-2: a company/modes.json that can't be used is reported, the built-in modes are shown, and saving asks before
+// replacing it. window.confirm is answered per case here (Cancel, then OK), so this page drops the usual "accept all".
+await step('MODE-5-2: an unreadable modes.json is reported, the built-in modes are shown, and replacing it asks first', async () => {
+  const { BUILT_IN_MODES } = await import('../js/modes.js');
+  const { validateModes } = await import('../js/model.js');
+  const broken = '{ "modes": [ { "id": "full", "name": "Full company"\n'; // not JSON
+  const invalid = JSON.stringify({ modes: [{ id: 'full', name: 'Fully on', about: 'Everyone.', departments: { executive: false, product: true } }] }, null, 2) + '\n'; // fails validateModes
+  for (const [what, text, answer] of [['not JSON', broken, 'dismiss'], ['fails the checks', invalid, 'accept']]) {
+    branchFrom('main', 'main', { 'company/modes.json': text }, `someone else: modes.json ${what}`);
+    const p = await freshPage('#organisation');
+    const asked = [];
+    p.removeAllListeners('dialog');
+    p.on('dialog', d => { asked.push(d.message()); return answer === 'accept' ? d.accept() : d.dismiss(); });
+    try {
+      const modes = modesSection(p);
+      await modes.waitFor();
+      await modes.getByText(/company\/modes\.json (can't|cannot|could not) be (read|used)/i).first().waitFor({ timeout: 10000 });
+      for (const m of BUILT_IN_MODES) {
+        const card = modeCard(p, m.name);
+        await card.waitFor();
+        assert.ok((await card.innerText()).includes(m.about), `${what}: the built-in ${m.name} is shown`);
+      }
+      assert.equal(await modeCard(p, 'Fully on').count(), 0, `${what}: the unusable file's modes are not offered`);
+      await p.getByRole('button', { name: 'Edit modes' }).click();
+      await p.getByLabel('Name', { exact: true }).first().waitFor();
+      const ed = (await p.getByRole('dialog').isVisible()) ? p.getByRole('dialog') : modes;
+      const commits = calls.length;
+      await ed.getByRole('button', { name: /^Save/ }).click();
+      await until(() => asked.length > 0, `${what}: saving asks before replacing the file`);
+      assert.match(asked[0], /modes\.json/, asked[0]);
+      assert.match(asked[0], /replace|overwrite/i, asked[0]);
+      if (answer === 'dismiss') {
+        await p.waitForTimeout(500);
+        assert.equal(calls.slice(commits).filter(c => c[0] === 'commit').length, 0, 'Cancel commits nothing');
+        assert.equal(textAt('main', 'company/modes.json'), text, 'the team\'s file is kept');
+      } else {
+        await until(() => textAt('main', 'company/modes.json') !== text, 'OK replaces the file');
+        const saved = JSON.parse(textAt('main', 'company/modes.json'));
+        assert.deepEqual(saved.modes.map(m => m.name), BUILT_IN_MODES.map(m => m.name), 'with the built-in modes');
+        assert.deepEqual(validateModes(saved, JSON.parse(textAt('main', 'company/org.json'))), []);
+      }
+    } finally { await p.context().close(); }
+  }
+});
+
+await step('MODE-5-3: mode names without Latin letters get valid, unique ids', async () => {
+  const { validateModes } = await import('../js/model.js');
+  const p = await freshPage('#organisation');
+  try {
+    await modesSection(p).waitFor();
+    await p.getByRole('button', { name: 'Edit modes' }).click();
+    await p.getByLabel('Name', { exact: true }).first().waitFor();
+    const ed = (await p.getByRole('dialog').isVisible()) ? p.getByRole('dialog') : modesSection(p);
+    const names = ed.getByLabel('Name', { exact: true });
+    for (const n of ['変更', 'Изменение']) {
+      await ed.getByRole('button', { name: 'Add mode' }).click();
+      await names.last().fill(n);
+    }
+    const before = textAt('main', 'company/modes.json');
+    await ed.getByRole('button', { name: /^Save/ }).click();
+    await until(() => textAt('main', 'company/modes.json') !== before, 'the modes are saved');
+    const saved = JSON.parse(textAt('main', 'company/modes.json'));
+    const added = saved.modes.slice(-2);
+    assert.deepEqual(added.map(m => m.name), ['変更', 'Изменение']);
+    for (const m of added) assert.match(m.id, /^mode(-[0-9]+)?$/, `${m.name}: a generic mode id, not "${m.id}"`);
+    assert.equal(new Set(saved.modes.map(m => m.id)).size, saved.modes.length, 'ids are unique');
+    assert.deepEqual(validateModes(saved, JSON.parse(textAt('main', 'company/org.json'))), []);
+  } finally { await p.context().close(); }
 });
 
 await step('phone layout', async () => {
