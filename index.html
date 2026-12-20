@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Factory Control</title>
 <meta name="description" content="Run your AI company: see and change the organisation, products and videos, and send commands to the team.">
-<meta name="theme-color" content="#1d2bd8">
+<meta name="theme-color" content="#0c3b34">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f2a26">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
@@ -21,12 +22,22 @@
 </header>
 <nav class="tabs" id="tabs" aria-label="Sections">
   <a href="#overview" data-tab="overview">Overview</a>
-  <a href="#organisation" data-tab="organisation" aria-label="Organisation"><span class="long">Organisation</span><span class="short" aria-hidden="true">Org</span></a>
-  <a href="#workflows" data-tab="workflows" aria-label="Workflows"><span class="long">Workflows</span><span class="short" aria-hidden="true">Flows</span></a>
+  <a href="#questions" data-tab="questions" aria-label="Questions">Questions<span class="badge" aria-hidden="true" hidden></span></a>
   <a href="#projects" data-tab="projects">Projects</a>
   <a href="#team" data-tab="team">Team</a>
-  <a href="#kpis" data-tab="kpis">KPIs</a>
-  <a href="#settings" data-tab="settings">Settings</a>
+  <a href="#quality" data-tab="quality" class="wide">Quality</a>
+  <a href="#kpis" data-tab="kpis" class="wide">KPIs</a>
+  <a href="#organisation" data-tab="organisation" class="wide">Organisation</a>
+  <a href="#workflows" data-tab="workflows" class="wide">Workflows</a>
+  <a href="#settings" data-tab="settings" class="wide">Settings</a>
+  <button type="button" class="more" id="more" popovertarget="more-menu" aria-haspopup="true">More</button>
+  <div id="more-menu" class="moremenu" popover>
+    <a href="#quality" data-more="quality">Quality<span class="help">Tests done and problems found</span></a>
+    <a href="#kpis" data-more="kpis">KPIs<span class="help">Speed, cost and savings</span></a>
+    <a href="#organisation" data-more="organisation">Organisation<span class="help">Departments and agents, on or off</span></a>
+    <a href="#workflows" data-more="workflows">Workflows<span class="help">Who does what, and when</span></a>
+    <a href="#settings" data-more="settings">Settings<span class="help">GitHub connection</span></a>
+  </div>
 </nav>
 <main id="view" tabindex="-1"><p class="muted pad">Loading…</p></main>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
