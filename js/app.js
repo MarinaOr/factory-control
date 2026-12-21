@@ -7,7 +7,7 @@ import {
   answerTitle, answerSent, answerRequest, andList, neverSkipped, validateModes, agentModel, MODEL_LABEL,
   parseQuestions, parseDecisions, questionBoard
 } from './model.js';
-import { parseReport, qualitySummary, FINDING_CATEGORIES } from './quality.js';
+import { parseReport, qualitySummary, ownerIds, FINDING_CATEGORIES } from './quality.js';
 import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from './modes.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
@@ -149,7 +149,7 @@ async function load() {
       ...best, name: factory.name || best.slug, type: known(factory.type) || '', domain: known(factory.domain) || '',
       regulated: factory.regulated, personalData: factory.personal_data,
       branches: copies.map(c => c.branch), storiesTotal: statuses.length, storiesDone: statuses.filter(s => s === 'done').length,
-      allQuestions, decisions, questionsProblem, questions: allQuestions.filter(q => q.status === 'open' && !decided.has(q.id)), backlogWritten: isWritten('docs/backlog.md', backlog), alphaLogWritten: isWritten('docs/alpha-log.md', alphaLog)
+      allQuestions, decisions, questionsProblem, questions: allQuestions.filter(q => q.status !== 'answered' && !decided.has(q.id)), backlogWritten: isWritten('docs/backlog.md', backlog), alphaLogWritten: isWritten('docs/alpha-log.md', alphaLog)
     };
   });
   const videoList = await pool([...videos.values()], 4, async copies => {
@@ -855,16 +855,22 @@ function nowCard(p, a) {
       el('div', { class: 'spread' }, el('h3', {}, `The team asks you (${a.questions.length})`),
         el('a', { class: 'small', href: `#questions?product=${encodeURIComponent(p.slug)}` }, 'See all questions, answered too')),
       el('ul', {}, a.questions.map(q => el('li', {},
-        el('div', {}, el('b', {}, `${q.id} `), q.blocking ? el('span', { class: 'pill bad' }, 'Blocks the work') : null, ' ', q.title),
+        el('div', {}, el('b', {}, `${q.id} `), q.blocking ? el('span', { class: 'pill bad' }, 'Blocks the work') : null, q.assumed ? [' ', assumedPill()] : null, ' ', q.title,
+          q.assumed && q.answer ? el('p', { class: 'muted small' }, `The team went ahead with: ${assumedText(q.answer)}`) : null),
         answerControl(p, q))))) : null
   ];
 }
+
+// A question the team went ahead on by assumption still waits for the CEO to confirm or change it.
+const assumedPill = () => el('span', { class: 'pill warn' }, 'Assumed — please confirm');
+const assumedText = answer => String(answer || '').replace(/^\s*assumption\b\s*[:—–-]?\s*/i, '');
+const answerWord = q => (q.assumed ? 'Confirm or change…' : 'Answer…');
 
 // "Answer…", or a link to the answer already sent (so a question is not answered twice by two parallel runs).
 function answerControl(p, q) {
   const sent = answerSent(state.data.commands, p.slug, q);
   if (sent) return el('a', { href: `#thread-${sent.number}` }, `Answer sent (#${sent.number})`);
-  return el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, 'Answer…');
+  return el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, answerWord(q));
 }
 
 // Answer one open question: sent to the Chief of Staff as a command, who records it in decisions.md and continues.
@@ -914,6 +920,7 @@ function answerDialog(p, q) {
     el('h2', {}, `Answer ${q.id}`),
     el('p', { class: 'muted small' }, meta),
     el('p', {}, el('b', {}, q.title)),
+    q.assumed && q.answer ? el('p', { class: 'small' }, assumedPill(), ' The team went ahead with: ', assumedText(q.answer)) : null,
     q.details ? el('details', { class: 'full', open: q.details.length < 600 }, el('summary', {}, 'Read the full question'),
       mdBlock(q.details, p.branch, `apps/${p.slug}/docs/open-questions.md`)) : null,
     picks.length ? el('fieldset', { class: 'pick options' }, el('legend', {}, 'Pick an option'), picks) : null,
@@ -986,10 +993,12 @@ function questionCard(i) {
       el('p', {}, el('a', { href: `#thread-${i.issue.number}` }, `See the conversation (#${i.issue.number})`)));
   }
   return el('div', { class: `qcard card${i.blocking ? ' blocks' : ''}` },
-    el('p', { class: 'qline muted small' }, i.product.name, ' · ', el('span', { class: 'qid' }, i.id), i.blocking ? [' · ', el('span', { class: 'pill bad' }, 'Blocks the work')] : null),
+    el('p', { class: 'qline muted small' }, i.product.name, ' · ', el('span', { class: 'qid' }, i.id), i.blocking ? [' · ', el('span', { class: 'pill bad' }, 'Blocks the work')] : null,
+      i.assumed ? [' · ', assumedPill()] : null),
     el('p', { class: 'qtitle' }, i.title),
     asked ? el('p', { class: 'muted small' }, asked) : null,
-    el('div', { class: 'row' }, p ? el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, 'Answer…') : null),
+    i.assumed && i.answer ? el('div', {}, el('p', { class: 'small' }, 'The team went ahead with:'), ...clamped(assumedText(i.answer), 'Show more', 'blockquote', 'answer')) : null,
+    el('div', { class: 'row' }, p ? el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, answerWord(q)) : null),
     q.details ? el('details', { class: 'full' }, el('summary', {}, 'Read the full question'), mdBlock(q.details, p?.branch || 'main', `apps/${i.product.slug}/docs/open-questions.md`)) : null);
 }
 
@@ -1055,12 +1064,12 @@ function viewQuestions(params) {
   const jump = id => e => { e.preventDefault(); $(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
   select.addEventListener('change', () => {
     product = select.value; state.qShowAll = false;
-    history.replaceState(null, '', product ? `#questions?product=${encodeURIComponent(product)}` : '#questions');
+    replaceHash(product ? `#questions?product=${encodeURIComponent(product)}` : '#questions');
     draw();
   });
   search.addEventListener('input', () => { state.qSearch = search.value; draw(); });
   clear.addEventListener('click', () => {
-    product = ''; select.value = ''; search.value = ''; state.qSearch = ''; history.replaceState(null, '', '#questions'); draw();
+    product = ''; select.value = ''; search.value = ''; state.qSearch = ''; replaceHash('#questions'); draw();
   });
   draw();
   const unreadable = d.products.filter(p => p.questionsProblem);
@@ -1711,8 +1720,9 @@ const statusPill = f => (f.status === 'fixed' ? el('span', { class: 'pill ok' },
 const verdictPill = r => (!r ? el('span', { class: 'pill quiet' }, 'Not yet')
   : r.passed ? el('span', { class: 'pill ok' }, r.kind === 'audit' ? '✓ Passed' : '✓ Approved')
     : el('span', { class: `pill ${r.kind === 'audit' ? 'bad' : 'warn'}` }, r.kind === 'audit' ? 'Failed' : 'Changes asked'));
-const ownersText = owner => ownerIdsOf(owner).map(whoName).join(', ');
-const ownerIdsOf = owner => String(owner || '').split(/,|\band\b|\//).map(x => (/^\s*([a-z][a-z0-9]*(?:-[a-z0-9]+)*)/i.exec(x) || [])[1]).filter(x => x && !/^(via|the|see|with|both)$/i.test(x));
+// The org's members as [{ id, title }], so an owner text is read as the agents it names.
+const orgAgents = () => (state.data?.org?.departments || []).flatMap(dep => dep.members || []).map(m => ({ id: m.id, title: m.title || m.id }));
+const ownersText = owner => { const ids = ownerIds(owner, orgAgents()); return ids.length ? ids.map(whoName).join(', ') : String(owner || '').trim(); };
 
 function guide() {
   const line = (term, text) => el('p', {}, el('b', {}, term), ' ', text);
@@ -1841,7 +1851,7 @@ function qualityOf(v, product) {
   const reports = products.flatMap(p => p.reports);
   const findings = reports.flatMap(r => r.findings.map(f => ({ ...f, product: r.product, slug: r.slug, story: r.story, kind: r.kind, branch: r.branch, path: r.path })))
     .sort((a, b) => (a.status !== 'open') - (b.status !== 'open') || b.round - a.round || a.product.localeCompare(b.product) || a.story.localeCompare(b.story, undefined, { numeric: true }) || a.id.localeCompare(b.id, undefined, { numeric: true }));
-  return { products, reports, findings, summary: qualitySummary(reports) };
+  return { products, reports, findings, summary: qualitySummary(reports, { agents: orgAgents() }) };
 }
 
 function viewQuality() {
@@ -2388,6 +2398,8 @@ async function route() {
 
 // A new page: close the More menu, draw it, and start at its top.
 let routedHash = null;
+// Rewrite the address without drawing again, and remember it as drawn: typing the old address again then still draws it.
+function replaceHash(hash) { history.replaceState(null, '', hash); routedHash = location.hash; }
 function go() {
   routedHash = location.hash;
   try { if ($('more-menu').matches(':popover-open')) $('more-menu').hidePopover(); } catch { /* no popover support */ }

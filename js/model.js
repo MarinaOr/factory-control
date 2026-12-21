@@ -104,7 +104,9 @@ export function parseQuestions(text) {
     const details = src.slice(m.index + m[0].length).split(/^#{1,6}\s/m)[0].trim();
     const b = bullets(details), tag = (m[2] || '').trim();
     const answer = 'answer' in b ? unemphasise(b.answer).replace(/\s+/g, ' ').trim() : '';
-    const answered = /^answered$/i.test(tag) || !NO_ANSWER.test(answer);
+    // "ASSUMPTION …": the team went ahead on a default the CEO never confirmed, so it still waits for the CEO.
+    const assumed = /^assumption\b/i.test(answer);
+    const answered = !assumed && (/^answered$/i.test(tag) || !NO_ANSWER.test(answer));
     const meta = {};
     for (const part of String(b['asked by'] !== undefined ? `Asked by: ${b['asked by']}` : '').split(/\s+·\s+/)) {
       const x = /^(Asked by|Stage|Affects)\s*:\s*(.*)$/i.exec(part.trim());
@@ -112,8 +114,8 @@ export function parseQuestions(text) {
     }
     const dates = answer.match(/\b\d{4}-\d{2}-\d{2}\b/g);
     return {
-      id: m[1], title: m[3].trim(), tag, blocking: /^blocking/i.test(tag), status: answered ? 'answered' : 'open',
-      answer: answered ? answer : '', answeredOn: answered && dates ? dates.at(-1) : null,
+      id: m[1], title: m[3].trim(), tag, blocking: /^blocking/i.test(tag), status: assumed ? 'assumed' : answered ? 'answered' : 'open', assumed,
+      answer: answered || assumed ? answer : '', answeredOn: answered && dates ? dates.at(-1) : null,
       askedBy: meta['asked by'] || '', stage: meta.stage || '', affects: meta.affects || '',
       options: b.options ? unemphasise(b.options).replace(/\s+/g, ' ').trim() : '', details
     };
@@ -121,7 +123,8 @@ export function parseQuestions(text) {
 }
 
 // The questions that still wait for an answer, as before: { id, blocking, title, details } (and the rest).
-export const openQuestions = text => parseQuestions(text).filter(q => q.status === 'open');
+// Assumed ones too: the CEO has still to confirm them (assumed: true).
+export const openQuestions = text => parseQuestions(text).filter(q => q.status !== 'answered');
 
 // decisions.md: "- Q-007 (2026-12-14, CEO): only the owner can delete a shared list. → prd FR-12, STORY-004".
 export function parseDecisions(text) {
@@ -334,13 +337,13 @@ export function questionBoard({ products = [], commands = [], login = '' } = {})
     for (const q of p.questions || []) {
       if (seen.has(q.id)) continue;
       seen.add(q.id);
-      const base = { kind: 'question', product, id: q.id, title: q.title, blocking: q.blocking, question: q, issue: null };
+      const base = { kind: 'question', product, id: q.id, title: q.title, blocking: q.blocking, assumed: Boolean(q.assumed), question: q, issue: null };
       const d = decided.get(q.id);
       if (d) { items.push({ ...base, state: 'answered', answer: d.answer, answeredOn: d.date || q.answeredOn || null, decision: d }); continue; }
       if (q.status === 'answered') { items.push({ ...base, state: 'answered', answer: q.answer, answeredOn: q.answeredOn }); continue; }
       const sent = answerSent(commands, p.slug, q);
       if (sent) items.push({ ...base, state: 'sent', answer: answerOf(sent.body), answeredOn: null, issue: sent });
-      else items.push({ ...base, state: 'open', answer: '', answeredOn: null });
+      else items.push({ ...base, state: 'open', answer: q.assumed ? q.answer : '', answeredOn: null });
     }
     for (const d of p.decisions || []) {
       if (seen.has(d.id)) continue;

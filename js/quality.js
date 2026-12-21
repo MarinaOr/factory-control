@@ -30,9 +30,32 @@ const RULES = [
 ].map(([name, words]) => [name, words.map(w => new RegExp(`(?<![\\w-])${typeof w === 'string' ? w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+') : w.source}s?(?![\\w-])`, 'i'))]);
 
 const categoryNamed = name => FINDING_CATEGORIES.find(c => c.name.toLowerCase() === String(name || '').trim().toLowerCase())?.name;
-// The agent ids in an owner text such as "test-engineer (contract case), developer (unit case)".
-export const ownerIds = owner => [...new Set(String(owner || '').split(/,|\band\b|\//).map(part => (/^\s*([a-z][a-z0-9]*(?:-[a-z0-9]+)*)/i.exec(part) || [])[1]?.toLowerCase())
-  .filter(id => id && !['via', 'the', 'see', 'with', 'both'].includes(id)))];
+// The agent ids in an owner text such as "test-engineer (contract case), developer (unit case)", in order, without
+// repeats. With agents ([{ id, title }], org.json's members) only those count, named by id or title in any case, a
+// hyphen and a space alike; the longest name wins where two overlap. Without agents, the first word of each part.
+const nameRe = name => new RegExp(`(?<![\\w-])${String(name).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[-\s]+/g, '[-\\s]+')}(?![\\w-])`, 'gi');
+export function ownerIds(owner, agents) {
+  const text = String(owner || '');
+  if (!Array.isArray(agents)) {
+    return [...new Set(text.split(/,|\band\b|\//).map(part => (/^\s*([a-z][a-z0-9]*(?:-[a-z0-9]+)*)/i.exec(part) || [])[1]?.toLowerCase())
+      .filter(id => id && !['via', 'the', 'see', 'with', 'both'].includes(id)))];
+  }
+  const hits = [];
+  for (const a of agents) {
+    for (const name of new Set([a?.id, a?.title].filter(n => typeof n === 'string' && /\w/.test(n)))) {
+      for (const m of text.matchAll(nameRe(name))) hits.push({ at: m.index, end: m.index + m[0].length, id: a.id });
+    }
+  }
+  hits.sort((x, y) => x.at - y.at || (y.end - y.at) - (x.end - x.at));
+  const out = [];
+  let end = -1;
+  for (const h of hits) {
+    if (h.at < end) continue;
+    end = h.end;
+    if (!out.includes(h.id)) out.push(h.id);
+  }
+  return out;
+}
 
 // The type of a finding. "Category: X" wins when X is a known type. Else an audit finding is about the tests (or about
 // the design when only the architect owns it), and a review finding goes by the first keyword rule that matches.
@@ -58,6 +81,10 @@ const VERDICT = w => {
 };
 const VERDICT_RE = /\bverdict\s*:?\s*\**\s*:?\s*\**\s*([A-Za-z]+)/i;
 const FINDING_START = /^\s*(?:[-*]\s+)?\*\*\s*([A-Za-z]{1,3}\d*-\d+)\b(.*)$/;
+// A numbered finding: "1. **minor — `src/a.ts:18`, the title.** Body…". A numbered line with no severity first
+// ("1. **Unit tests:** 48 pass.") is a check, not a finding.
+const NUMBERED_START = new RegExp(`^\\s*(\\d+)\\.\\s+\\*\\*\\s*${SEV_RE}\\s*[—–-]\\s*(.*)$`, 'i');
+const isStart = l => FINDING_START.test(l) || NUMBERED_START.test(l);
 const RESOLUTION = /^[\s,:;.()—–-]*(?:is\s+|was\s+|now\s+)?(resolved|closed|fixed|addressed|done)\b/i;
 
 // Plain text: no markdown marks, links as their text.
@@ -114,23 +141,27 @@ function findingsOf(rounds, kind) {
       const line = lines[i];
       const h = /^(#{2,6})\s+(.*)$/.exec(line);
       if (h) { sev = h[1].length >= 3 ? HEADING_SEV[h[2].trim().toLowerCase().replace(/[^a-z]/g, '')] || null : null; continue; }
-      const m = FINDING_START.exec(line);
-      if (!m) continue;
-      const after = m[2], close = after.indexOf('**');
+      const n = NUMBERED_START.exec(line), m = n ? null : FINDING_START.exec(line);
+      if (!m && !n) continue;
+      const after = n ? `${n[2]} — ${n[3]}` : m[2], close = after.indexOf('**');
       const header = close >= 0 ? after.slice(0, close) : after, rest = close >= 0 ? after.slice(close + 2) : '';
-      if (RESOLUTION.test(header)) continue;
-      const word = new RegExp(`[—–:-]\\s*(?:severity\\s*:\\s*)?\\(?${SEV_RE}\\b`, 'i').exec(header);
+      if (m && RESOLUTION.test(header)) continue;
+      const word = n ? [n[0], n[2]] : new RegExp(`[—–:-]\\s*(?:severity\\s*:\\s*)?\\(?${SEV_RE}\\b`, 'i').exec(header);
       if (!word && !sev) continue;
-      // The paragraph: up to the next finding, heading or rule.
+      // The paragraph: up to the next finding, heading or rule, or a blank line followed by a line of plain text (not
+      // indented, not a list item), such as the review's closing words.
       const body = [];
-      for (let j = i + 1; j < lines.length && !FINDING_START.test(lines[j]) && !/^#{1,6}\s|^\s*(---|\*\*\*)\s*$/.test(lines[j]); j++) body.push(lines[j]);
-      cands.push({ id: m[1], bullet: /^\s*[-*]\s/.test(line), line, header, rest, body: body.join('\n').trim(), headingSev: sev, word: word && SEV_WORD[word[1].toLowerCase()] });
+      for (let j = i + 1; j < lines.length && !isStart(lines[j]) && !/^#{1,6}\s|^\s*(---|\*\*\*)\s*$/.test(lines[j]); j++) {
+        if (!lines[j].trim() && body.some(l => l.trim()) && /^\S/.test(lines[j + 1] || '') && !/^(?:[-*+]|\d+[.)])\s/.test(lines[j + 1])) break;
+        body.push(lines[j]);
+      }
+      cands.push({ id: n ? `#${n[1]}` : m[1], numbered: Boolean(n), bullet: /^\s*[-*]\s/.test(line), line, header, rest, body: body.join('\n').trim(), headingSev: sev, word: word && SEV_WORD[word[1].toLowerCase()] });
     }
     // A summary bullet ("- **F-1 (major):** …") does not count when the finding is written out in the same round.
     const byId = new Map();
     for (const c of cands) { const had = byId.get(c.id); if (!had || (had.bullet && !c.bullet)) byId.set(c.id, c); }
     for (const c of byId.values()) {
-      if (found.some(f => f.id === c.id)) continue; // a later round restating an earlier finding
+      if (!c.numbered && found.some(f => f.id === c.id)) continue; // a later round restating an earlier finding (numbers start again each round)
       const severity = c.word || c.headingSev || LETTER_SEV[c.id[0]] || 'unrated';
       const owner = (/\bowners?\s*:\s*([^.*\n]+?)\s*(?:\.|\*\*|$)/i.exec(c.header) || /\bowners?\s*:\s*([^.*\n]+?)\s*(?:\.|\*\*|$)/im.exec(c.body) || [])[1]?.trim() || '';
       const restPath = /^\s*[—–-]?\s*`?([^\s`]+)`?/.exec(c.rest)?.[1];
@@ -148,7 +179,7 @@ function findingsOf(rounds, kind) {
         .filter(l => /\w/.test(l.replace(/`[^`]*`/g, '')) && !/^where\s*:/i.test(l)).map(l => l.replace(/^problem\s*:\s*/i, '')).join(' ');
       const title = clip(plainText(labels.join(' — ')) || firstSentence(plainText(after)));
       const blocking = /\(blocking/i.test(c.line) || severity === 'blocker' || (kind === 'review' && severity === 'major');
-      found.push({ id: c.id, round: r + 1, severity, blocking, owner, file, title,
+      found.push({ id: c.id, numbered: c.numbered, round: r + 1, severity, blocking, owner, file, title,
         category: categorise(`${c.line}\n${c.body}`, { kind, owner }), status: 'open' });
     }
   });
@@ -159,7 +190,9 @@ function findingsOf(rounds, kind) {
 function resolvedLater(rounds, f) {
   const id = f.id.replace(/[-]/g, '\\-');
   const bullet = new RegExp(`^\\s*[-*]\\s+\\**\\s*${id}\\b([^\\n]*)`);
-  const row = new RegExp(`^\\s*\\|\\s*\\**\\s*${id}\\s*\\**\\s*\\|([^\\n]*)`);
+  // A status row: its first cell starts with the id (a numbered finding's "#" may be left out), any title after it;
+  // only the next cell, the status, is read.
+  const row = new RegExp(`^\\s*\\|\\s*\\**\\s*${f.numbered ? `#?${f.id.slice(1)}` : id}(?![\\w-])[^|]*\\|([^|]*)`);
   return rounds.slice(f.round).some(r => r.lines.some(l => {
     const b = bullet.exec(l);
     if (b) { const head = b[1].includes('**') ? b[1].slice(0, b[1].indexOf('**')) : b[1].slice(0, 60); return RESOLUTION.test(head) || /^[^a-z]*\b(resolved|closed|fixed|addressed)\b/i.test(head); }
@@ -174,6 +207,17 @@ const MUTATION_RES = [
   /^#+\s*(?:round[- ]\d+\s+)?mutation summary[^\n]*\n+[^\n%]*?\**(\d+(?:\.\d+)?)\s?%/gim
 ];
 
+// The AC ids of a table's first cell: "AC-005-1", or a range "AC-005-2 … AC-005-4" (also "..", "–", "—", "to").
+function acIds(cell) {
+  const t = String(cell || '').trim();
+  if (/^AC-[\w-]+$/.test(t)) return [t];
+  const r = /^(AC-(?:\w+-)*?)(\d+)(?:\s*(?:…|\.{2,3}|[–—])\s*|\s+(?:-|to)\s+)(?:(AC-(?:\w+-)*?))?(\d+)$/.exec(t);
+  if (!r || (r[3] && r[3] !== r[1])) return [];
+  const from = Number(r[2]), to = Number(r[4]);
+  if (!(to > from) || to - from > 200) return [];
+  return Array.from({ length: to - from + 1 }, (_, i) => `${r[1]}${from + i}`);
+}
+
 // One report file. kind: 'audit' | 'review'; file: its path, for the story id when no heading names one.
 export function parseReport(text, kind = 'audit', file = '') {
   const src = String(text || '');
@@ -183,9 +227,9 @@ export function parseReport(text, kind = 'audit', file = '') {
   let mutation = null, at = -1;
   for (const re of MUTATION_RES) for (const m of src.matchAll(re)) if (m.index >= at) { at = m.index; mutation = Number(m[1]); }
   const acTables = tablesOf(src.split('\n')).map(t => ({ t, v: t.head.findIndex(h => /^verdict$/i.test(h.trim())) }))
-    .filter(({ t, v }) => v > 0 && t.rows.some(row => /^AC-[\w-]+$/.test(row[0] || '')));
+    .filter(({ t, v }) => v > 0 && t.rows.some(row => acIds(row[0]).length));
   const last = acTables.at(-1);
-  const acs = last ? last.t.rows.filter(row => /^AC-[\w-]+$/.test(row[0] || '')).map(row => ({ id: row[0], verdict: (/[A-Za-z]+/.exec(row[last.v] || '') || [''])[0].toUpperCase() })) : [];
+  const acs = last ? last.t.rows.flatMap(row => acIds(row[0]).map(id => ({ id, verdict: (/[A-Za-z]+/.exec(row[last.v] || '') || [''])[0].toUpperCase() }))) : [];
   const passed = verdict === 'PASS' || verdict === 'APPROVE';
   const findings = findingsOf(rounds, kind);
   for (const f of findings) {
@@ -202,7 +246,9 @@ const median = xs => {
 const emptyRow = () => ({ total: 0, open: 0, blocker: 0, major: 0, minor: 0, nit: 0, unrated: 0 });
 
 // The headline numbers over parsed reports, each with `product` (its name) and `kind` added.
-export function qualitySummary(reports = []) {
+// agents: org.json's members ([{ id, title }]); with them, "by owner" counts those agents only, and a finding that names
+// none of them as "unassigned".
+export function qualitySummary(reports = [], { agents } = {}) {
   const key = r => `${r.product}\u0000${r.story}`;
   const audits = reports.filter(r => r.kind === 'audit'), reviews = reports.filter(r => r.kind === 'review');
   const stories = new Map();
@@ -227,7 +273,8 @@ export function qualitySummary(reports = []) {
       if (f.status === 'open') { c.open++; byProduct[r.product].open++; if (f.blocking) byProduct[r.product].blocking++; }
       byStatus[f.status]++;
       byProduct[r.product].total++;
-      for (const id of ownerIds(f.owner)) byOwner[id] = (byOwner[id] || 0) + 1;
+      const who = ownerIds(f.owner, agents);
+      for (const id of who.length || !agents ? who : ['unassigned']) byOwner[id] = (byOwner[id] || 0) + 1;
     }
   }
   const notThrough = [];
