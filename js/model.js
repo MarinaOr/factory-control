@@ -78,14 +78,67 @@ export function testersInvited(status) {
   return Boolean(g4) && (status.log || []).some(e => e.date >= g4.date && /\binvit/i.test(e.text) && /\btesters?\b/i.test(e.text));
 }
 
-// Open questions in open-questions.md (or a video's status.md): "## Q-007 [blocking] Who can delete a shared list?",
-// with the text under the heading (the options and the team's recommendation) as details.
-export function openQuestions(text) {
+// Questions in open-questions.md (or a video's status.md): "## Q-007 [blocking] Who can delete a shared list?", then
+// bullets "- Asked by: X · Stage: Y · Affects: Z", "- Options: (a) … (b) …" and "- Answer: …". Products mark answers in
+// place ("[answered]", or an Answer bullet with real text) as well as moving them to decisions.md, so both count.
+const Q_HEAD = /^#{2,3}[ \t]+(Q-\d+)\b[ \t]*(?:\[([^\]\n]*)\])?[ \t]*(.*)$/gm;
+const NO_ANSWER = /^(|pending|-|—|–)$/i;
+// Markdown emphasis and code marks removed, as plain text.
+export const unemphasise = t => String(t || '').replace(/\*\*|__|`/g, '').replace(/(^|[^\w*])[*_](?=\S)([^*_\n]*?\S)[*_](?![\w*])/g, '$1$2');
+// The text of each "- Name: text" bullet of a question, with its indented continuation lines joined by single spaces.
+function bullets(details) {
+  const out = {};
+  let key = null;
+  for (const line of details.split('\n')) {
+    const m = /^[-*][ \t]+([A-Za-z][A-Za-z ]{0,30}?)[ \t]*:[ \t]*(.*)$/.exec(line);
+    if (m) { key = m[1].toLowerCase(); if (!(key in out)) out[key] = m[2].trim(); else key = null; continue; }
+    if (key && /^[ \t]+\S/.test(line) && !/^[ \t]*[-*][ \t]/.test(line)) out[key] = `${out[key]} ${line.trim()}`.trim();
+    else key = null;
+  }
+  return out;
+}
+
+export function parseQuestions(text) {
   const src = String(text || '');
-  return [...src.matchAll(/^#{2,3}\s+(Q-\d+)\s*(\[blocking\])?\s*(.*)$/gim)].map(m => ({
-    id: m[1], blocking: Boolean(m[2]), title: m[3].trim(),
-    details: src.slice(m.index + m[0].length).split(/^#{1,6}\s/m)[0].trim()
-  }));
+  return [...src.matchAll(Q_HEAD)].map(m => {
+    const details = src.slice(m.index + m[0].length).split(/^#{1,6}\s/m)[0].trim();
+    const b = bullets(details), tag = (m[2] || '').trim();
+    const answer = 'answer' in b ? unemphasise(b.answer).replace(/\s+/g, ' ').trim() : '';
+    // "ASSUMPTION …": the team went ahead on a default the CEO never confirmed, so it still waits for the CEO.
+    const assumed = /^assumption\b/i.test(answer);
+    const answered = !assumed && (/^answered$/i.test(tag) || !NO_ANSWER.test(answer));
+    const meta = {};
+    for (const part of String(b['asked by'] !== undefined ? `Asked by: ${b['asked by']}` : '').split(/\s+·\s+/)) {
+      const x = /^(Asked by|Stage|Affects)\s*:\s*(.*)$/i.exec(part.trim());
+      if (x) meta[x[1].toLowerCase()] = x[2].trim();
+    }
+    const dates = answer.match(/\b\d{4}-\d{2}-\d{2}\b/g);
+    return {
+      id: m[1], title: m[3].trim(), tag, blocking: /^blocking/i.test(tag), status: assumed ? 'assumed' : answered ? 'answered' : 'open', assumed,
+      answer: answered || assumed ? answer : '', answeredOn: answered && dates ? dates.at(-1) : null,
+      askedBy: meta['asked by'] || '', stage: meta.stage || '', affects: meta.affects || '',
+      options: b.options ? unemphasise(b.options).replace(/\s+/g, ' ').trim() : '', details
+    };
+  });
+}
+
+// The questions that still wait for an answer, as before: { id, blocking, title, details } (and the rest).
+// Assumed ones too: the CEO has still to confirm them (assumed: true).
+export const openQuestions = text => parseQuestions(text).filter(q => q.status !== 'answered');
+
+// decisions.md: "- Q-007 (2026-12-14, CEO): only the owner can delete a shared list. → prd FR-12, STORY-004".
+export function parseDecisions(text) {
+  const out = [];
+  for (const line of String(text || '').split('\n')) {
+    const m = /^\s*[-*]\s+\**(Q-\d+)\**\s*(?:\(([^)]*)\))?\s*:\s*(.*)$/.exec(line);
+    if (!m) continue;
+    const inner = (m[2] || '').split(',').map(s => s.trim()).filter(Boolean);
+    const date = inner.find(s => /^\d{4}-\d{2}-\d{2}$/.test(s)) || null;
+    const by = inner.filter(s => s !== date).join(', ') || null;
+    const [answer, refs = ''] = m[3].split(/\s*→\s*/);
+    out.push({ id: m[1], date, by, answer: unemphasise(answer).trim(), refs: refs.split(',').map(r => r.trim()).filter(Boolean) });
+  }
+  return out;
 }
 
 export function storyStatus(text) {
@@ -213,7 +266,7 @@ export const answerSent = (commands, slug, q) => commands.find(i => i.state === 
 // Does an open command wait for the CEO? Yes when the latest comment is someone else's, unless it is the GitHub action's
 // "Claude Code is working…" comment: the Chief of Staff's run is still going.
 const RUN_IN_PROGRESS = /^\W*Claude Code is working\b/i;
-const awaitsReply = (i, login) => i.state === 'open' && Boolean(i.lastComment) &&
+export const awaitsReply = (i, login) => i.state === 'open' && Boolean(i.lastComment) &&
   i.lastComment.user?.login !== (login || i.user?.login) && !RUN_IN_PROGRESS.test(i.lastComment.body || '');
 
 // Everything that waits for the CEO, in one list. products[i] also carries what load() reads from its live branch:
@@ -223,14 +276,15 @@ const awaitsReply = (i, login) => i.state === 'open' && Boolean(i.lastComment) &
 export function waitingItems(products, videos, proposals, { commands = [], login = '' } = {}) {
   const product = (kind, p, text) => ({ kind, product: p, href: `#product-${encodeURIComponent(p.slug)}`, text });
   const video = (kind, v, text) => ({ kind, video: v, href: `#video-${encodeURIComponent(v.slug)}`, text });
-  const unanswered = p => (p.questions || []).filter(q => !answerSent(commands, p.slug, q));
+  const unanswered = p => (p.questions || []).filter(q => q.status !== 'answered' && !answerSent(commands, p.slug, q));
   const asked = p => {
     const open = unanswered(p), blocking = open.filter(q => q.blocking).length;
-    return `Answer ${plural(open.length, 'question')} for ${p.name}${blocking ? ` (${blocking} blocking)` : ''}`;
+    return `${p.name}: ${plural(open.length, 'question')} for you${blocking ? ` (${blocking} ${blocking === 1 ? 'blocks' : 'block'} the work)` : ''}`;
   };
+  const questions = p => ({ kind: 'questions', product: p, href: `#questions?product=${encodeURIComponent(p.slug)}`, text: asked(p), blocking: unanswered(p).some(q => q.blocking) });
   return [
     ...products.filter(p => waitingGate(p.stage)).map(p => ({ kind: 'gate', product: p, text: `${p.name}: approve gate ${waitingGate(p.stage)}` })),
-    ...products.filter(p => unanswered(p).length).map(p => product('questions', p, asked(p))),
+    ...products.filter(p => unanswered(p).length).sort((a, b) => questions(b).blocking - questions(a).blocking).map(questions),
     ...products.filter(p => p.stage === 'plan' && p.backlogWritten).map(p => product('backlog', p, `Approve the backlog for ${p.name}`)),
     ...products.filter(p => p.stage === 'internal-alpha' && !p.alphaLogWritten).map(p => product('alpha', p, `Try ${p.name} and note it in the alpha log`)),
     ...products.filter(p => p.stage === 'external-testing' && !testersInvited(p)).map(p => product('testers', p, `Invite testers for ${p.name}`)),
@@ -253,6 +307,61 @@ export function answerRequest(slug, q, answer, branch = 'main') {
     'My answer:', '', String(answer).trim(), '',
     `Chief of Staff: move ${q.id} from open-questions.md to decisions.md as one line, then continue with the product's next step.`
   ].join('\n') + whereNote('product', slug, branch);
+}
+
+// The CEO's own answer in an answer command's body (answerRequest's "My answer:" part), or '' when it is not there.
+export function answerOf(body) {
+  const m = /(?:^|\n)My answer:\n+([\s\S]*?)\n+Chief of Staff: move\b/.exec(String(body || ''));
+  return m ? m[1].trim() : '';
+}
+
+// The product a conversation is about: a product slug named in its title, the longest one when several match.
+function productOfTitle(title, products) {
+  const t = String(title || '').toLowerCase();
+  return [...products].sort((a, b) => b.slug.length - a.slug.length)
+    .find(p => new RegExp(`(^|[^a-z0-9-])${p.slug.replace(/[-]/g, '\\-')}([^a-z0-9-]|$)`).test(t)) || null;
+}
+
+export const COMPANY = { slug: '', name: 'Company' };
+const qNumber = id => Number(/\d+/.exec(id || '')?.[0] ?? Infinity);
+
+// Every question of every product in one list, as the Questions screen shows it: open (and conversations that wait for
+// the CEO), answer sent (an open answer command exists) and answered (in place, or in decisions.md, which wins).
+// products: [{ slug, name, questions: parseQuestions(…), decisions: parseDecisions(…) }]; commands as for waitingItems.
+export function questionBoard({ products = [], commands = [], login = '' } = {}) {
+  const items = [];
+  for (const p of products) {
+    const product = { slug: p.slug, name: p.name };
+    const decided = new Map((p.decisions || []).map(d => [d.id, d]));
+    const seen = new Set();
+    for (const q of p.questions || []) {
+      if (seen.has(q.id)) continue;
+      seen.add(q.id);
+      const base = { kind: 'question', product, id: q.id, title: q.title, blocking: q.blocking, assumed: Boolean(q.assumed), question: q, issue: null };
+      const d = decided.get(q.id);
+      if (d) { items.push({ ...base, state: 'answered', answer: d.answer, answeredOn: d.date || q.answeredOn || null, decision: d }); continue; }
+      if (q.status === 'answered') { items.push({ ...base, state: 'answered', answer: q.answer, answeredOn: q.answeredOn }); continue; }
+      const sent = answerSent(commands, p.slug, q);
+      if (sent) items.push({ ...base, state: 'sent', answer: answerOf(sent.body), answeredOn: null, issue: sent });
+      else items.push({ ...base, state: 'open', answer: q.assumed ? q.answer : '', answeredOn: null });
+    }
+    for (const d of p.decisions || []) {
+      if (seen.has(d.id)) continue;
+      seen.add(d.id);
+      items.push({ kind: 'question', product, id: d.id, title: '', blocking: false, state: 'answered', answer: d.answer, answeredOn: d.date || null, decision: d, issue: null });
+    }
+  }
+  for (const i of commands.filter(c => awaitsReply(c, login))) {
+    const p = productOfTitle(i.title, products);
+    items.push({ kind: 'reply', product: p ? { slug: p.slug, name: p.name } : COMPANY, id: '', title: i.title.replace(/^\[factory\]\s*/, ''),
+      blocking: false, state: 'open', answer: '', answeredOn: null, issue: i, href: `#thread-${i.number}` });
+  }
+  const order = { open: 0, sent: 1, answered: 2 };
+  const byProduct = (a, b) => a.product.name.localeCompare(b.product.name) || qNumber(a.id) - qNumber(b.id) || (a.issue?.number || 0) - (b.issue?.number || 0);
+  return items.sort((a, b) => order[a.state] - order[b.state] ||
+    (a.state === 'open' ? (b.blocking - a.blocking) || byProduct(a, b)
+      : a.state === 'answered' ? (!a.answeredOn - !b.answeredOn) || String(b.answeredOn || '').localeCompare(String(a.answeredOn || '')) || byProduct(a, b)
+        : byProduct(a, b)));
 }
 
 // Where a product or video lives when it is not on main yet (only on its own branch), for the command's body. Factory's

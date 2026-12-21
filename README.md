@@ -9,6 +9,22 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
   it is written, a final cut to approve or a video to post, proposals to decide, and conversations where the team
   replied last and waits for you (not while its run is still working). In external testing, inviting testers counts
   as done once the status Log, after the G4 approval, says the testers were invited. Every product or video marked "Needs you" is in it.
+- **Questions**: everything the team asked you, in three groups: **Open — waiting for you** (questions that block the
+  work first, and conversations where the team waits for your reply), **Answer sent — the team will record it** (your
+  answer, and a link to the conversation) and **Answered** (the answer and its date). A question counts as answered when
+  it is marked so in `open-questions.md` (`[answered]`, or an Answer line with real text) or is in `decisions.md`.
+  Filter by product (kept in the address, `#questions?product=<slug>`) and search by Q-number or words. Answering shows
+  the team's options as buttons that fill in your answer; you can still write your own. The tab shows how many are open.
+- **Quality**: what the independent checks found, from each product's test audits (`docs/audits/STORY-*.md`) and code
+  reviews (`docs/reviews/STORY-*.md`): stories checked, stories through quality first time, promises (acceptance
+  criteria) checked, planted bugs caught (the mutation score) and open findings; the findings by type (security,
+  compliance and privacy, weak or missing tests, correctness, UX and accessibility, architecture, documentation,
+  maintainability, other); stories not through quality yet; the tests done per story; and every finding, filterable.
+  "What the words mean" explains the terms. The reports are read in the background after the Overview draws, and
+  again after Refresh. The Overview has a small Quality card.
+- **Look**: a calm emerald green-blue in light and dark mode, with every text and control colour checked for contrast
+  (WCAG 2.2 AA). On a phone the bottom bar has Overview, Questions, Projects, Team and **More** (Quality, KPIs,
+  Organisation, Workflows, Settings); from 900px wide all sections show in one row.
 - **Organisation**: every department and agent. Switch them on or off (silenced agents can't run), edit roles, move or remove staff, and add agents or departments. All changes are saved together as one commit. Each agent shows the model it runs on (Opus, Sonnet or Haiku, from the `model:` line of its `.claude/agents/<id>.md`; "—" when it has none), read only when the page opens; the Chief of Staff runs on your session's model, new agents start on Sonnet, and *Why these models* opens the Models section of Factory's `docs/process.md`.
 - **Modes** (top of Organisation): switch whole departments on or off in one click, for example **Just build software**
   (product, design, engineering and quality on; marketing, videos, finance and growth off), **Full company** or
@@ -38,7 +54,7 @@ An installable app (PWA) for running the **Factory** AI company from a phone or 
   - A department that still owes a document from an earlier stage shows "Missing: …". Work whose people are all
     silenced shows "Silenced: …" and, on the board, sits in your column as blocked: only you can bring them back.
   - **Answer questions in the app**: "Now" lists the product's open questions with the team's options. Press
-    *Answer…*, write your answer and *Send*: it goes to the Chief of Staff as a command, who records it in
+    *Answer…*, write or pick your answer and *Send answer*: it goes to the Chief of Staff as a command, who records it in
     `decisions.md` and continues. The app never edits the documents itself. A question with its answer sent shows
     "Answer sent (#n)" and no longer counts as waiting for you.
 - **Board by department** (Projects → Board): every task in progress across all products and videos, one column per department and one for you, with a filter per product.
@@ -144,6 +160,9 @@ FACTORY_DIR=../factory node tests/e2e.mjs  # browser test against a fake GitHub 
   stops (no network, no DOM). `validateModes` in `js/model.js` mirrors `validate_modes` in Factory's `scripts/workflows.py`.
 - `js/kpi.js`: the KPIs from the run records, commands, pull requests, stories and resource plans (no network, no DOM).
   It mirrors `scripts/run-metrics.py` (`parse_title`) and `docs/process.md` ("KPIs") in Factory.
+- `js/quality.js`: reads test audits and code reviews (rounds, verdicts, acceptance criteria, mutation score, findings
+  with their severity, type and status) and sums them up (no network, no DOM). It reads both finding formats: the older
+  free text and `**A-1 — major — Category: … — owner: …** — path` (Factory PR #14).
 - `js/github.js`: a small client for the GitHub REST API.
 - `js/app.js`: the views.
 - `sw.js`: caches only the app's own files.

@@ -1,6 +1,7 @@
 // End-to-end check: runs the app in Chromium against an in-memory fake of the GitHub API seeded with a Factory checkout.
 // Run: FACTORY_DIR=../factory node tests/e2e.mjs   (screenshots go to SHOTS_DIR, default tests/screenshots)
 import { createRequire } from 'node:module';
+import { TT_AUDIT_1, TT_REVIEW_1, TT_AUDIT_2, TT_REVIEW_2, BB_AUDIT_1, BB_REVIEW_1 } from './quality-fixtures.mjs';
 import { createServer } from 'node:http';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -78,6 +79,15 @@ if (filesAt('main').has('apps/budget-buddy/docs/resources.md')) {
     'apps/budget-buddy/docs/stories/STORY-002.md': '# STORY-002: Fix rounding\n\n- **Status:** done\n- **Type:** bug\n- **Found after:** STORY-001 (done)\n- **Found in:** build\n- **Size:** S\n- **Build rounds:** 2\n',
     'apps/budget-buddy/docs/stories/STORY-003.md': '# STORY-003: Fix the help text\n\n- **Status:** done\n- **Type:** bug\n- **Found after:** none\n- **Size:** S\n- **Build rounds:** 1\n' }, 'budget buddy stories');
 }
+// QS / QL: Budget Buddy has one recorded decision and no open question; its STORY-001 passed the test audit in round 2,
+// but its code review asked for changes (2 open findings, one a blocker). Tidy Tasks' reports are added in the Quality steps,
+// after MF-2-3 has checked that its audits/ folder holds only .gitkeep.
+const BB_REPORTS = { 'apps/budget-buddy/docs/audits/STORY-001.md': BB_AUDIT_1, 'apps/budget-buddy/docs/reviews/STORY-001.md': BB_REVIEW_1 };
+const TT_REPORTS = { 'apps/tidy-tasks/docs/audits/STORY-001.md': TT_AUDIT_1, 'apps/tidy-tasks/docs/reviews/STORY-001.md': TT_REVIEW_1,
+  'apps/tidy-tasks/docs/audits/STORY-002.md': TT_AUDIT_2, 'apps/tidy-tasks/docs/reviews/STORY-002.md': TT_REVIEW_2 };
+const REPORT_BLOBS = new Set(Object.values({ ...BB_REPORTS, ...TT_REPORTS }).map(t => sha1('blob' + t)));
+branchFrom('main', 'main', { ...BB_REPORTS, 'apps/budget-buddy/docs/decisions.md': textAt('main', 'apps/budget-buddy/docs/decisions.md').trimEnd() +
+  '\n\n- Q-001 (2026-12-14, CEO): Amounts in euros only for now.\n' }, 'budget buddy decision and reports');
 branchFrom('main', 'claude/kind-ritchie', product('tidy-tasks', 'A shared to-do list for small households', 'plan', 'mobile app', ['done', 'ready', 'draft']), 'tidy-tasks plan');
 // The live Tidy Tasks copy has a written PRD, backlog and stories, as the product owner and project manager would leave them.
 // Its ux.md and architecture.md are still the templates (a process breach the cockpit must show).
@@ -86,7 +96,13 @@ branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', {
     'Tidy Tasks helps **small households** share one to-do list. Must scope: a shared list and due dates. See [the market](market.md) and [requirements](#5-functional-requirements).')
     .replace('| FR-1 | The system shall … | E1 | Must |', '| FR-1 | The user can add a task with a due date | E1 | Must |\n| FR-2 | The user can share the list <img src=x onerror="window.__pwned=1"> | E1 | Must |'),
   'apps/tidy-tasks/docs/open-questions.md': textAt('claude/kind-ritchie', 'apps/tidy-tasks/docs/open-questions.md').trimEnd() +
-    '\n\n## Q-001 [blocking] Should the alpha include reminders?\n(a) yes (b) no. Recommendation: (b).\n',
+    '\n\n## Q-001 [blocking] Should the alpha include reminders?\n- Asked by: Product Owner · Stage: plan · Affects: STORY-003\n' +
+    '- Options: (a) yes, with one daily reminder; it needs notification consent (b) no reminders in the alpha (recommended)\n- Answer: _pending_\n' +
+    // QS-1-1 / QS-1-2: answered in place, so it is not open (not waiting, not on the product page), but it is on the Questions screen.
+    '\n## Q-002 [answered] Which ways to sign in at launch?\n- Asked by: Architect · Stage: discover\n- Answer: Email links only, no passwords. (2026-12-11)\n',
+  // QS-1-3: a decision recorded by the Chief of Staff.
+  'apps/tidy-tasks/docs/decisions.md': textAt('claude/kind-ritchie', 'apps/tidy-tasks/docs/decisions.md').trimEnd() +
+    '\n\n- Q-003 (2026-12-12, CEO): One shared list per household in the alpha. → prd FR-2\n',
   'apps/tidy-tasks/docs/backlog.md': textAt('claude/kind-ritchie', 'apps/tidy-tasks/docs/backlog.md').replace('|---|---|---|---|---|---|\n',
     '|---|---|---|---|---|---|\n| 1 | STORY-001 Add a task | S | done | ok | ok |\n| 2 | STORY-002 Share the list | M | ready | | |\n| 3 | STORY-003 Due dates | S | draft | | |\n'),
   'apps/tidy-tasks/docs/stories/STORY-001.md': '# STORY-001: Add a task\n\n- **Status:** done\n- **Size:** S\n- **Covers:** FR-1\n- **Build rounds:** 1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty list, when I add "Buy milk", then it is listed with today\'s date.\n- **AC-001-2:** Given a task, when I set a due date, then it is saved.\n'
@@ -130,7 +146,8 @@ pulls.push(...KPI.pulls);
 const b64 = t => Buffer.from(t, 'utf8').toString('base64');
 const calls = [];
 // Test controls: blobs that answer 500, and a delay on reading branch trees (to load slowly on purpose).
-const failBlobs = new Set(), slow = { trees: 0, metrics: 0 };
+const failBlobs = new Set(), slow = { trees: 0, metrics: 0, reports: 0 };
+const reportReads = { served: 0 }; // QL-2-1: blob reads of test audits and code reviews
 // KPI-2-4: when the runs file was sent (how many times).
 const metricsReads = { served: 0 };
 // MODEL-2-1: reads of the agent files on main (.claude/agents/<id>.md), as blobs or through the contents API.
@@ -236,6 +253,9 @@ async function newPage(opts) {
     const metrics = /factory-metrics/.test(decodeURIComponent(u.pathname)) || u.pathname.endsWith(`/git/blobs/${runsBlob}`);
     if (slow.metrics && metrics) await new Promise(r => setTimeout(r, slow.metrics));
     if (u.pathname.endsWith(`/git/blobs/${runsBlob}`)) metricsReads.served++;
+    const report = REPORT_BLOBS.has(/\/git\/blobs\/([0-9a-f]+)$/.exec(u.pathname)?.[1]);
+    if (report && slow.reports) await new Promise(r => setTimeout(r, slow.reports));
+    if (report) reportReads.served++;
     if (decodeURIComponent(u.pathname).includes('/contents/.claude/agents/')) agentReads.contents++;
     const blob = /\/git\/blobs\/([0-9a-f]+)$/.exec(u.pathname)?.[1];
     if (blob && [...filesAt('main')].some(([p, s]) => s === blob && p.startsWith('.claude/agents/'))) agentReads.blobs++;
@@ -290,7 +310,7 @@ await step('overview shows stage, waiting items, PRs and threads', async () => {
 
 await step('MF-5-1: "Waiting for you" lists everything that waits for the CEO, and counts it', async () => {
   const items = waitingList(page);
-  await items.filter({ hasText: /^Answer 1 question for Tidy Tasks/ }).filter({ hasText: /\b1 blocking\b/ }).waitFor(); // (a)
+  await items.filter({ hasText: /^Tidy Tasks: 1 question for you \(1 blocks the work\)/ }).waitFor(); // (a), TH-2-27; Q-002 is answered (QS-1-2)
   await items.filter({ hasText: 'how-to-share' }).filter({ hasText: /script/i }).waitFor(); // (b) the script is written, its approval pending
   await items.filter({ hasText: /^Approve the backlog for Tidy Tasks/ }).waitFor(); // (c)
   await items.filter({ hasText: /^Reply to the team: (\[factory\] )?Next step for tidy-tasks/ }).waitFor(); // (d) Claude asked a question on #3
@@ -300,8 +320,10 @@ await step('MF-5-1: "Waiting for you" lists everything that waits for the CEO, a
   const n = Number(/\d+$/.exec(heading)[0]);
   assert.equal(n, await items.count(), 'the count equals the list');
   assert.equal(n, 7, 'gate G1, final cut, P-001, questions, backlog, script and the reply to #3');
-  const href = await items.filter({ hasText: /^Answer 1 question for Tidy Tasks/ }).evaluate(n => (n.matches('a[href]') ? n : n.querySelector('a[href]'))?.getAttribute('href'));
-  assert.equal(href, '#product-tidy-tasks', 'the questions link to the product page');
+  const row = items.filter({ hasText: /^Tidy Tasks: 1 question for you/ });
+  const href = await row.evaluate(n => (n.matches('a[href]') ? n : n.querySelector('a[href]'))?.getAttribute('href'));
+  assert.equal(href, '#questions?product=tidy-tasks', 'QS-3-1 / TH-2-27: the questions link to the Questions screen, filtered to the product');
+  assert.match(await row.innerText(), /Answer(…|\.\.\.)/, 'TH-2-27: its action reads "Answer…"');
 });
 
 await step('projects grouped by type, newest copy of each product', async () => {
@@ -462,7 +484,12 @@ await step('KPI-3-1: the KPIs tab fits on a phone', async () => {
     await phone.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
     await phone.goto(URL0 + '#kpis'); await phone.reload();
     await phone.getByRole('heading', { name: 'KPIs', level: 1 }).waitFor();
-    assert.ok(await phone.locator('#tabs').getByRole('link', { name: 'KPIs', exact: true }).isVisible(), 'the tab is visible');
+    // TH-2-12: below 900px KPIs sits behind More, which is marked current on the KPI screen.
+    const more = phone.locator('#tabs').getByRole('button', { name: 'More', exact: true });
+    assert.equal(await more.getAttribute('aria-current'), 'page', 'More is current on the KPI screen');
+    await more.click();
+    assert.ok(await phone.locator('#more-menu').getByRole('link', { name: /^KPIs\b/ }).isVisible(), 'the KPIs link is in the More menu');
+    await phone.keyboard.press('Escape');
     await tile(phone, 'Tokens per change').getByText(K_(61, 3)).first().waitFor({ timeout: 15000 });
     const tabs = await phone.evaluate(() => { const t = document.getElementById('tabs'); return t.scrollWidth - t.clientWidth; });
     assert.ok(tabs <= 0, `the tab bar fits (overflow ${tabs}px)`);
@@ -526,7 +553,7 @@ await step('portfolio, product cockpit and department board', async () => {
   for (const name of flagged) assert.ok(waiting.some(t => t.includes(name)), `MF-5-2: "${name}" needs you, so it is in Waiting for you:\n${waiting.join('\n')}`);
   await page.screenshot({ path: join(SHOTS, 'portfolio.png'), fullPage: true });
   await tidy.click();
-  await page.locator('.nowcard').getByText('answer 1 open question (1 blocking)', { exact: false }).first().waitFor();
+  await page.locator('.nowcard').getByText('answer 1 open question (1 blocking)', { exact: false }).first().waitFor(); // QS-1-2: not the answered Q-002
   const product = deptCard(page, 'Product');
   await product.getByText('Done so far').waitFor();
   await product.locator('a.doc-chip', { hasText: 'prd.md' }).waitFor();
@@ -578,10 +605,184 @@ await step('portfolio, product cockpit and department board', async () => {
   assert.equal(await nextCards.count(), 0, 'and hidden again');
 });
 
+// ---------- Questions screen (QS-2, QS-3, TH-2-14..2-19) ----------
+// DOM contract chosen for these steps: the screen is #questions with an h1 "Questions". Each group is a <section> (or an
+// element with class "group") holding its h2 "<group name> (n)". The product filter is a <select> labelled "Product", the
+// search an input labelled "Search"; the "Showing n of m" line has role="status". The Questions tab is a link in #tabs
+// whose accessible name starts with "Questions"; its badge is aria-hidden.
+const OPEN = 'Open — waiting for you', SENT = 'Answer sent — the team will record it', DONE = 'Answered';
+const groupHeading = (pg, name) => pg.locator('main').getByRole('heading', { level: 2, name: new RegExp(`^${name} \\(\\d+\\)$`) });
+const qGroup = (pg, name) => groupHeading(pg, name).locator('xpath=ancestor::*[self::section or contains(concat(" ", @class, " "), " group ")][1]');
+const qCount = async (pg, name) => Number(/\((\d+)\)$/.exec((await groupHeading(pg, name).textContent()).trim())[1]);
+const qTab = pg => pg.locator('#tabs').getByRole('link', { name: /^Questions\b/ });
+const hashIs = (pg, h) => pg.waitForFunction(h => location.hash === h, h, { timeout: 5000 });
+const showingIs = (pg, t) => pg.waitForFunction(t => [...document.querySelectorAll('main [role="status"]')].some(n => n.textContent.trim() === t), t, { timeout: 5000 });
+
+await step('QS-3-1 / QS-3-2 / TH-2-14..2-17: the Questions screen: open (blocking first), sent and answered, with a counted tab', async () => {
+  await page.goto(URL0 + '#overview');
+  const row = waitingList(page).filter({ hasText: /^Tidy Tasks: 1 question for you/ });
+  await row.waitFor();
+  const rowIsLink = await row.evaluate(n => n.matches('a[href]'));
+  await (rowIsLink ? row : row.locator('a[href="#questions?product=tidy-tasks"]').first()).click();
+  await page.getByRole('heading', { name: 'Questions', level: 1 }).waitFor();
+  assert.equal(new URL(page.url()).hash, '#questions?product=tidy-tasks', 'QS-3-1: the waiting item opens the Questions screen for the product');
+  // TH-2-14: the tab counts open items (Q-001 and the reply awaited on #3); one of them blocks the work.
+  const tab = qTab(page);
+  await page.locator('#tabs').getByRole('link', { name: /^Questions, 2 open, 1 blocks? the work$/ }).waitFor();
+  assert.equal((await tab.locator('[aria-hidden="true"]').first().textContent()).trim(), '2', 'the badge shows the count and is aria-hidden');
+  await tab.click();
+  await hashIs(page, '#questions');
+  await qGroup(page, OPEN).waitFor();
+  assert.equal(await qCount(page, OPEN), 2, 'Q-001 and the conversation on #3');
+  assert.equal(await qCount(page, SENT), 0);
+  assert.equal(await qCount(page, DONE), 3, 'Q-002 answered in place; Q-003 and Budget Buddy\'s Q-001 in decisions.md');
+  // TH-2-15: the lead and summary lines, and "Showing n of m".
+  await page.getByText('What the team asked you, and what you decided. Answer the open ones to keep the work moving.').waitFor();
+  assert.match(await page.locator('main').innerText(), /\b2 open\s*·[^\n]*·\s*3 answered\b/, 'the summary line');
+  await showingIs(page, 'Showing 5 of 5');
+  // QS-3-2 / TH-2-17: open items, the blocking one first, then the conversation with "Reply".
+  const open = qGroup(page, OPEN), openText = await open.innerText();
+  assert.ok(openText.includes('Q-001') && openText.indexOf('Q-001') < openText.indexOf('Next step for tidy-tasks'), `blocking first:\n${openText}`);
+  for (const t of ['Should the alpha include reminders?', 'Blocks the work', 'Asked by Product Owner', 'Affects STORY-003', 'Conversation', 'Tidy Tasks'])
+    assert.ok(openText.includes(t), `the open group shows "${t}":\n${openText}`);
+  await open.getByText('The team can\'t decide these without you. Questions that block the work come first.').waitFor();
+  assert.equal(await open.getByRole('button', { name: /^Answer(…|\.\.\.)$/ }).count(), 1, 'one Answer… button; the conversation has Reply');
+  assert.ok(await open.locator('a[href="#thread-3"]').count() >= 1, '"Reply" goes to #thread-3');
+  const full = open.locator('details', { hasText: 'Read the full question' }).first();
+  await full.locator('summary').click();
+  await full.getByText(/notification consent/).waitFor();
+  await qGroup(page, SENT).getByText('No answers on their way.').waitFor();
+  // Answered, newest first: Budget Buddy Q-001 (14 Dec), Tidy Tasks Q-003 (12 Dec), Q-002 (11 Dec).
+  const done = qGroup(page, DONE), doneText = await done.innerText();
+  const at = s => { const i = doneText.indexOf(s); assert.ok(i >= 0, `"${s}" is answered:\n${doneText}`); return i; };
+  assert.ok(at('Amounts in euros only') < at('One shared list per household') && at('One shared list per household') < at('Email links only'), `newest first:\n${doneText}`);
+  for (const t of ['14 Dec 2026', '12 Dec 2026', '11 Dec 2026', 'Q-002', 'Which ways to sign in at launch?', 'Budget Buddy'])
+    assert.ok(doneText.includes(t), `the answered group shows "${t}":\n${doneText}`);
+  assert.equal(await done.getByRole('button', { name: /^Answer(…|\.\.\.)$/ }).count(), 0, 'no Answer… button for answered questions');
+  await page.screenshot({ path: join(SHOTS, 'questions.png'), fullPage: true });
+});
+
+await step('QS-3-3 / TH-2-15 / TH-2-19: filter by product (kept in the hash) and search in place', async () => {
+  const product = page.getByLabel('Product', { exact: true });
+  const options = await product.evaluate(s => [...s.options].map(o => o.text.trim()));
+  assert.equal(options[0], 'All products', options.join(' | '));
+  assert.ok(options.some(o => /^Tidy Tasks\b/.test(o)) && options.some(o => /^Budget Buddy\b/.test(o)), options.join(' | '));
+  await product.selectOption({ label: options.find(o => /^Budget Buddy\b/.test(o)) });
+  await hashIs(page, '#questions?product=budget-buddy');
+  await qGroup(page, OPEN).getByText('No open questions for Budget Buddy.').waitFor();
+  const done = await qGroup(page, DONE).innerText();
+  assert.ok(done.includes('Amounts in euros only') && !done.includes('Email links only'), `only Budget Buddy:\n${done}`);
+  await showingIs(page, 'Showing 1 of 5');
+  await page.locator('main').getByText('Clear', { exact: true }).waitFor(); // shown while a filter is on
+  // From a link, as the product page and the Overview do.
+  await page.goto(URL0 + '#questions?product=tidy-tasks');
+  await qGroup(page, OPEN).getByText('Should the alpha include reminders?').waitFor();
+  assert.match(await product.evaluate(s => s.options[s.selectedIndex].text), /^Tidy Tasks\b/);
+  await showingIs(page, 'Showing 4 of 5');
+  // Search: over id, title and answer; typing filters in place and keeps the focus; only the product is in the hash.
+  const search = page.getByLabel('Search', { exact: true });
+  assert.equal(await search.getAttribute('placeholder'), 'Q-number or words in the question or answer');
+  await search.click();
+  await search.pressSequentially('sign in');
+  await showingIs(page, 'Showing 1 of 5');
+  assert.equal(await page.evaluate(() => document.activeElement?.value), 'sign in', 'the focus stays in the search box');
+  assert.equal(new URL(page.url()).hash, '#questions?product=tidy-tasks', 'the search is not in the hash');
+  assert.ok((await qGroup(page, DONE).innerText()).includes('Which ways to sign in at launch?'));
+  await search.fill('Q-003');
+  await showingIs(page, 'Showing 1 of 5');
+  assert.ok((await qGroup(page, DONE).innerText()).includes('One shared list per household'), 'by Q-number');
+  await search.fill('reminderz');
+  await page.getByText('No question matches “reminderz”.').waitFor();
+  await page.getByRole('button', { name: 'Clear the search' }).click();
+  assert.equal(await search.inputValue(), '');
+  await showingIs(page, 'Showing 4 of 5');
+  await product.selectOption({ label: 'All products' });
+  await hashIs(page, '#questions');
+  await search.fill('euros'); // an answer's words
+  await showingIs(page, 'Showing 1 of 5');
+  await search.fill('');
+});
+
+await step('QQ-R2-6: after the filter rewrites the hash, typing the old hash again still draws its page', async () => {
+  const product = page.getByLabel('Product', { exact: true });
+  await page.goto(URL0 + '#questions?product=budget-buddy');
+  await showingIs(page, 'Showing 1 of 5');
+  await product.selectOption({ label: 'All products' }); // history.replaceState → #questions
+  await hashIs(page, '#questions');
+  await showingIs(page, 'Showing 5 of 5');
+  await page.evaluate(() => { location.hash = '#questions?product=budget-buddy'; }); // as if typed in the address bar
+  await showingIs(page, 'Showing 1 of 5');
+  assert.match(await product.evaluate(sel => sel.options[sel.selectedIndex].text), /^Budget Buddy\b/);
+  // The same after "Clear".
+  await page.locator('main').getByText('Clear', { exact: true }).click();
+  await hashIs(page, '#questions');
+  await showingIs(page, 'Showing 5 of 5');
+  await page.evaluate(() => { location.hash = '#questions?product=budget-buddy'; });
+  await showingIs(page, 'Showing 1 of 5');
+  await page.goto(URL0 + '#questions');
+  await showingIs(page, 'Showing 5 of 5');
+});
+
+await step('QS-3-4 / TH-2-18: the answer dialog offers the options as quick picks, and checks the answer inline', async () => {
+  await page.goto(URL0 + '#questions');
+  const before = issues.length;
+  await qGroup(page, OPEN).getByRole('button', { name: /^Answer(…|\.\.\.)$/ }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('heading', { name: 'Answer Q-001', level: 2 }).waitFor();
+  await dialog.getByText('Tidy Tasks · asked by Product Owner').waitFor();
+  assert.equal(await dialog.locator('details', { hasText: 'Read the full question' }).first().evaluate(d => d.open), true, 'short details start open');
+  const pick = dialog.getByRole('group', { name: 'Pick an option' });
+  assert.equal(await pick.getByRole('button').count(), 2, 'one button per option');
+  const a = pick.getByRole('button', { name: /^\(a\) yes, with one daily reminder/ }), b = pick.getByRole('button', { name: /^\(b\) no reminders in the alpha/ });
+  await b.getByText('Recommended', { exact: true }).waitFor();
+  assert.equal(await a.getByText('Recommended', { exact: true }).count(), 0, 'only the recommended option is marked');
+  assert.ok(!/notification consent/.test(await a.innerText()), 'the label stops at the first ";"');
+  const box = dialog.getByLabel('Your answer — pick an option above or write your own; you can add a reason.');
+  await b.click();
+  assert.equal(await b.getAttribute('aria-pressed'), 'true');
+  assert.equal((await box.inputValue()).trim().replace(/…$/, ''), '(b) no reminders in the alpha');
+  await a.click();
+  assert.deepEqual([await a.getAttribute('aria-pressed'), await b.getAttribute('aria-pressed')], ['true', 'false'], 'a pick replaces the earlier one');
+  assert.equal((await box.inputValue()).trim().replace(/…$/, ''), '(a) yes, with one daily reminder');
+  await box.fill('(a) yes, with one daily reminder at 9 am'); // the CEO can still write freely
+  assert.equal(await box.inputValue(), '(a) yes, with one daily reminder at 9 am');
+  // An empty answer: an inline error, not a toast behind the dialog.
+  await box.fill('');
+  await dialog.getByRole('button', { name: 'Send answer', exact: true }).click();
+  await dialog.getByRole('alert').waitFor();
+  assert.equal(await box.getAttribute('aria-invalid'), 'true');
+  assert.equal(issues.length, before, 'nothing is sent');
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(issues.length, before, 'Cancel sends nothing');
+});
+
+await step('QS-2-1 / TH-2-19: a product whose questions cannot be read says so; the others still show', async () => {
+  const RP = 'apps/recipe-planner/docs/open-questions.md';
+  failBlobs.add(filesAt('app/recipe-planner').get(RP));
+  const p2 = await newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await p2.goto(URL0);
+    await p2.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+    await p2.goto(URL0 + '#questions'); await p2.reload();
+    await p2.getByText('Recipe Planner: its questions could not be read. Press Refresh.').waitFor({ timeout: 15000 });
+    await qGroup(p2, OPEN).getByText('Should the alpha include reminders?').waitFor();
+    await p2.goto(URL0 + '#overview');
+    await waitingList(p2).filter({ hasText: /^Tidy Tasks: 1 question for you/ }).waitFor(); // the Overview still loads
+  } finally {
+    await p2.context().close();
+    failBlobs.clear();
+  }
+});
+
 await step('MF-5-3: answer an open question from the product page', async () => {
   await page.goto(URL0 + '#product-tidy-tasks');
   const now = section(page, 'Now');
   await now.getByText('Should the alpha include reminders?', { exact: false }).first().waitFor();
+  // QS-3-5: only open questions, and a link to all of them.
+  await now.getByRole('heading', { name: 'The team asks you (1)' }).waitFor();
+  assert.equal(await now.getByText('Which ways to sign in at launch?').count(), 0, 'QS-1-2: the answered Q-002 is not asked again');
+  assert.equal(await now.getByRole('link', { name: 'See all questions, answered too' }).getAttribute('href'), '#questions?product=tidy-tasks');
   const buttons = now.getByRole('button', { name: /^Answer(…|\.\.\.)$/ });
   await buttons.first().waitFor();
   assert.equal(await buttons.count(), 1, 'one "Answer…" button per open question');
@@ -592,6 +793,8 @@ await step('MF-5-3: answer an open question from the product page', async () => 
   const before = issues.length;
   await dialog.getByRole('button', { name: /^Send/ }).click();
   await until(() => issues.length > before, 'the answer is sent as an issue');
+  const made = issues.find(i => i.title === '[factory] Answer Q-001 for tidy-tasks');
+  await page.getByText(`Answer sent to the team (#${made.number}).`).waitFor(); // TH-2-18
   const [, title, body] = calls.findLast(c => c[0] === 'issue');
   assert.equal(title, '[factory] Answer Q-001 for tidy-tasks');
   assert.match(body, /Q-001/);
@@ -626,9 +829,24 @@ await step('MF-9-3: an answered question says "Answer sent" with a link, and is 
   await page.goto(URL0 + '#overview');
   const items = waitingList(page);
   await items.filter({ hasText: /^Reply to the team: (\[factory\] )?Next step for tidy-tasks/ }).waitFor(); // the list is loaded
-  assert.equal(await items.filter({ hasText: /^Answer \d+ questions? for Tidy Tasks/ }).count(), 0, `the only open question has its answer sent:\n${(await items.allTextContents()).join('\n')}`);
+  assert.equal(await items.filter({ hasText: /^Tidy Tasks: \d+ questions? for you/ }).count(), 0, `the only open question has its answer sent:\n${(await items.allTextContents()).join('\n')}`);
   const heading = await page.getByRole('heading', { name: /^Waiting for you: \d+$/ }).textContent();
   assert.equal(Number(/\d+$/.exec(heading)[0]), await items.count(), 'the count equals the list');
+});
+
+await step('QS-3-2 / TH-2-17 / TH-2-14: an answer sent moves to "Answer sent", with the answer and the conversation', async () => {
+  const sent = issues.find(i => i.title === '[factory] Answer Q-001 for tidy-tasks');
+  await page.goto(URL0 + '#questions');
+  await qGroup(page, SENT).waitFor();
+  assert.equal(await qCount(page, SENT), 1);
+  assert.equal(await qCount(page, OPEN), 1, 'only the conversation on #3 is open');
+  const g = qGroup(page, SENT), text = await g.innerText();
+  for (const t of ['Q-001', 'Answer sent', 'Your answer:', 'No reminders in the alpha.']) assert.ok(text.includes(t), `"${t}" in:\n${text}`);
+  await g.getByText('You answered. The Chief of Staff writes it into the product\'s decisions on its next run.').waitFor();
+  const link = g.getByRole('link', { name: `See the conversation (#${sent.number})` });
+  assert.ok([`#thread-${sent.number}`, sent.html_url].includes(await link.getAttribute('href')), await link.getAttribute('href'));
+  assert.equal(await g.getByRole('button', { name: /^Answer(…|\.\.\.)$/ }).count(), 0, 'a question is never answered twice');
+  await page.locator('#tabs').getByRole('link', { name: /^Questions, 1 open$/ }).waitFor(); // the conversation, which blocks nothing
 });
 
 await step('MF-9-2 / MF-9-6: "Reply to the team" only once a run has ended, judged on the latest of many comments', async () => {
@@ -1039,6 +1257,194 @@ await step('MF-6-2: when a product cannot be read, every section and the board s
   }
 });
 
+// ---------- Quality screen (QL-2, QL-3, TH-2-20..2-28) ----------
+// The fixtures are the reports of tests/quality-fixtures.mjs: Tidy Tasks STORY-001 and STORY-002, Budget Buddy STORY-001
+// (3 stories audited and reviewed, 9 rounds, 13 findings: 2 open, both Budget Buddy's, one a blocker; 1 of 3 stories through
+// quality first time; 7 ACs checked; median mutation 95.13 %).
+// DOM contract chosen for these steps: the screen is #quality with an h1 "Quality" and a <select> labelled "Product". The
+// headline tiles are .tile elements holding their title as an element of its own (as on the KPI screen). "Findings by type",
+// "Not through quality yet", "Tests done" and "All findings" each sit in a <section> under an h2 starting with that name; each
+// "Findings by type" row is a <button aria-pressed>; the All findings filters are selects labelled "Type" and "Severity" and
+// buttons (or radios) "All", "Open", "Fixed", "Accepted"; its "Showing n of m findings" line has role="status".
+// Binding decision 3: the first-pass tile is labelled "Stories through quality first time".
+const qlSection = (pg, start) => pg.locator('main').getByRole('heading', { level: 2, name: new RegExp(`^${start}`) }).locator('xpath=ancestor::section[1]');
+const findingsShow = (pg, t) => pg.waitForFunction(t => [...document.querySelectorAll('main [role="status"]')].some(n => n.textContent.trim() === t), t, { timeout: 5000 });
+const colourOf = (pg, v) => pg.evaluate(v => { const d = document.createElement('div'); d.style.color = `var(${v})`; document.body.append(d); const c = getComputedStyle(d).color; d.remove(); return c; }, v);
+const ghFile = (slug, path) => new RegExp(`^https://github\\.com/o/Factory/blob/[^/]+(/[^/]+)?/apps/${slug}/docs/${path.replace('.', '\\.')}$`);
+const FIRST_TIME = 'Stories through quality first time';
+let qp; // a fresh page for the Quality steps (no report read or cached before)
+
+await step('QL-2-1 / TH-2-27 / TH-2-28: the Overview draws first; its Quality card fills in afterwards, reading each report once', async () => {
+  branchFrom('claude/kind-ritchie', 'claude/kind-ritchie', TT_REPORTS, 'test audits and code reviews for STORY-001 and STORY-002');
+  qp = await newPage({ viewport: { width: 1280, height: 900 } });
+  await qp.goto(URL0);
+  await qp.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+  const before = reportReads.served;
+  slow.reports = 3000;
+  try {
+    await qp.goto(URL0 + '#overview'); await qp.reload();
+    await qp.getByRole('heading', { name: /^Waiting for you: \d+$/ }).waitFor();
+    await synced(qp);
+    assert.equal(reportReads.served, before, 'the Overview does not wait for the reports');
+    const card = qp.getByRole('heading', { name: 'Quality', exact: true }).locator('xpath=ancestor::*[self::section or contains(concat(" ", @class, " "), " card ")][1]');
+    await card.getByText('Reading test results…').waitFor();
+    await card.getByText(/open findings/).waitFor({ timeout: 30000 });
+    const text = (await card.innerText()).replace(/\s+/g, ' ');
+    assert.match(text, /\b2 open findings · 1 blocks the work\b/, text);
+    assert.match(text, /\b33(\.\d)?\s?%/, `1 of 3 stories through quality first time: ${text}`);
+    assert.equal(await card.getByRole('link', { name: 'See tests and findings' }).getAttribute('href'), '#quality');
+    assert.equal(await card.evaluate(n => getComputedStyle(n).borderLeftColor), await colourOf(qp, '--bad'), 'the card has the --bad edge: something blocks the work');
+    // TH-2-27: Waiting for you, then Your software, then the Performance and Quality cards side by side.
+    const y = async h => (await h.first().boundingBox()).y;
+    const yWait = await y(qp.getByRole('heading', { name: /^Waiting for you: \d+$/ })), ySoft = await y(qp.getByRole('heading', { name: 'Your software', exact: true }));
+    const yPerf = await y(qp.getByRole('heading', { name: 'Performance', exact: true })), yQual = await y(qp.getByRole('heading', { name: 'Quality', exact: true }));
+    assert.ok(yWait < ySoft && ySoft < yPerf, `order: waiting ${yWait}, software ${ySoft}, performance ${yPerf}`);
+    assert.ok(Math.abs(yPerf - yQual) < 4, `Performance and Quality side by side (${yPerf}, ${yQual})`);
+  } finally { slow.reports = 0; }
+  assert.equal(reportReads.served - before, 6, 'each of the six reports read once, from the live copy');
+  await qp.screenshot({ path: join(SHOTS, 'overview-quality.png'), fullPage: true });
+  // Opening Quality uses the reports already read.
+  await qp.locator('#tabs').getByRole('link', { name: 'Quality', exact: true }).click();
+  await qp.getByRole('heading', { name: 'Quality', level: 1 }).waitFor();
+  await tile(qp, 'Stories checked').waitFor();
+  assert.equal(reportReads.served - before, 6, 'the blob cache is reused');
+});
+
+await step('QL-3-1 / TH-2-20 / TH-2-21: the Quality screen\'s headline numbers, in plain words', async () => {
+  await qp.getByText('What the independent checks found before work was called done. Every story\'s tests are audited and its code is reviewed.').waitFor();
+  await tile(qp, 'Stories checked').getByText('3 test audits, 3 code reviews').waitFor({ timeout: 15000 });
+  const t = async name => (await tile(qp, name).innerText()).replace(/\s+/g, ' ');
+  assert.match(await t('Stories checked'), /\b3\b/);
+  assert.match(await t(FIRST_TIME), /\b33(\.\d)?\s?%/, await t(FIRST_TIME));
+  assert.match(await t('Promises checked'), /\b7\b/, await t('Promises checked'));
+  assert.match(await t('Promises checked'), /Acceptance criteria tested/);
+  assert.match(await t('Planted bugs caught'), /\b95(\.\d+)?\s?%/, `the median of 100, 95.13 and 91.5: ${await t('Planted bugs caught')}`);
+  assert.match(await t('Planted bugs caught'), /80% or more is good/);
+  assert.match(await t('Open findings'), /\b2\b/, await t('Open findings'));
+  assert.match(await t('Open findings'), /\b1 blocks the work\b/);
+  assert.equal(await tile(qp, 'Open findings').evaluate(n => getComputedStyle(n).borderLeftColor), await colourOf(qp, '--bad'), 'the Open findings tile has the --bad edge');
+  const guide = qp.locator('details.guide');
+  assert.equal(await guide.evaluate(d => d.open), false, '"What the words mean" starts collapsed');
+  await guide.locator('summary').click();
+  for (const word of ['Test audit:', 'Code review:', 'Round:', 'Mutation score:', 'Finding:', 'Severity:', 'Status:']) await guide.getByText(word).first().waitFor();
+  const screen = await qp.locator('main').innerText();
+  for (const raw of ['parseReport', 'unrated', 'byCategory']) assert.ok(!screen.includes(raw), `QL-3-6: no raw word "${raw}" on screen`);
+  await qp.screenshot({ path: join(SHOTS, 'quality.png'), fullPage: true });
+});
+
+await step('QL-3-2 / TH-2-22: findings by type, sorted by open count; tapping a row filters the list', async () => {
+  const quality = await import('../js/quality.js'); // the plain-words explanations
+  const types = qlSection(qp, 'Findings by type');
+  const rows = types.locator('button[aria-pressed]');
+  await rows.first().waitFor();
+  assert.equal(await rows.count(), 7, 'one row per type that has a finding (not Compliance & privacy, not Other)');
+  const names = await rows.evaluateAll(bs => bs.map(b => b.textContent.trim()));
+  ['Correctness', 'Maintainability', 'Weak or missing tests', 'UX & accessibility'].forEach((n, i) => assert.ok(names[i].startsWith(n), `row ${i + 1} is ${n}: ${names.join(' | ')}`));
+  const corr = rows.filter({ hasText: /^\s*Correctness/ });
+  const ct = (await corr.innerText()).replace(/\s+/g, ' ');
+  assert.match(ct, /\b3 · 1 open\b/, ct);
+  assert.match(ct, /\b1 blocker · 2 minor\b/, ct);
+  assert.ok(ct.includes(quality.FINDING_CATEGORIES.find(c => c.name === 'Correctness').about), `the explanation: ${ct}`);
+  for (const w of ['Blocker', 'Major', 'Minor', 'Nit']) await types.getByText(w, { exact: true }).first().waitFor(); // the legend
+  assert.equal(await types.locator('[aria-hidden="true"]').count() > 0, true, 'the bars are aria-hidden');
+  const all = qlSection(qp, 'All findings');
+  await findingsShow(qp, 'Showing 13 of 13 findings');
+  await corr.click();
+  assert.equal(await corr.getAttribute('aria-pressed'), 'true');
+  await all.getByText('Only Correctness').waitFor();
+  await findingsShow(qp, 'Showing 3 of 13 findings');
+  assert.ok(await all.evaluate(n => n.getBoundingClientRect().top < innerHeight), 'the list is scrolled into view');
+  await corr.click();
+  assert.equal(await corr.getAttribute('aria-pressed'), 'false');
+  await findingsShow(qp, 'Showing 13 of 13 findings');
+  await corr.click();
+  await all.getByText('Show all', { exact: true }).click();
+  await findingsShow(qp, 'Showing 13 of 13 findings');
+  assert.equal(await corr.getAttribute('aria-pressed'), 'false', '"Show all" clears the type');
+});
+
+await step('QL-3-3 / QL-1-5 / TH-2-23 / TH-2-24: tests done per product and story, and what is not through quality yet', async () => {
+  const nt = qlSection(qp, 'Not through quality yet');
+  await nt.getByText('Budget Buddy · STORY-001 — code review asked for changes in round 1 (2 open findings)').waitFor();
+  assert.match(await nt.getByRole('link', { name: 'Read the review' }).getAttribute('href'), ghFile('budget-buddy', 'reviews/STORY-001.md'));
+  assert.equal(await nt.getByText(/Tidy Tasks/).count(), 0, 'Tidy Tasks is through');
+  const done = qlSection(qp, 'Tests done');
+  await done.getByRole('heading', { level: 3, name: 'Tidy Tasks — 2 stories' }).waitFor();
+  await done.getByRole('heading', { level: 3, name: 'Budget Buddy — 1 story' }).waitFor();
+  await done.getByText('No tests audited yet').first().waitFor(); // Recipe Planner
+  const s2 = done.locator('tr', { hasText: 'STORY-002' });
+  const s2t = (await s2.innerText()).replace(/\s+/g, ' ');
+  for (const re of [/✓ Passed/, /round 2/, /✓ Approved/, /\b3 of 3 passed\b/, /\b95(\.\d+)?\s?%/]) assert.match(s2t, re, s2t);
+  const audit = s2.getByRole('link', { name: 'Test audit of STORY-002 on GitHub' }), review = s2.getByRole('link', { name: 'Code review of STORY-002 on GitHub' });
+  assert.match(await audit.getAttribute('href'), ghFile('tidy-tasks', 'audits/STORY-002.md'));
+  assert.match(await review.getAttribute('href'), ghFile('tidy-tasks', 'reviews/STORY-002.md'));
+  assert.equal(await audit.getAttribute('target'), '_blank');
+  const bb = done.locator('tr', { hasText: 'STORY-001' }).filter({ hasText: 'Changes asked' });
+  const bbt = (await bb.innerText()).replace(/\s+/g, ' ');
+  for (const re of [/✓ Passed/, /round 2/, /Changes asked/, /round 1/, /\b2 of 2 passed\b/, /\b9(1\.5|2)\s?%/]) assert.match(bbt, re, bbt);
+});
+
+await step('QL-3-4 / TH-2-25 / TH-2-26: all findings, open first, with filters and an empty state', async () => {
+  const all = qlSection(qp, 'All findings');
+  await findingsShow(qp, 'Showing 13 of 13 findings');
+  const text = (await all.innerText()).replace(/[ \t]+/g, ' ');
+  const at = s => { const i = text.indexOf(s); assert.ok(i >= 0, `"${s}" in:\n${text}`); return i; };
+  assert.ok(Math.max(at('R-1'), at('R-2')) < Math.min(at('F-1'), at('M-1'), at('A-1')), `open first:\n${text}`);
+  assert.match(text, /Budget Buddy · STORY-001 · code review, round 1 · R-1 · fix by: Developer · src\/split\.ts:40/, 'line 3 of a finding');
+  assert.ok(text.includes('fix by: Test Engineer') && !text.includes('fix by: test-engineer'), 'owners show as agent titles');
+  assert.ok(await all.locator('code', { hasText: 'src/split.ts:40' }).count() >= 1, 'the file path is code');
+  assert.equal(await all.getByRole('link', { name: 'Read the report' }).count(), 13);
+  const chip = name => all.getByRole('button', { name, exact: true }).or(all.getByRole('radio', { name, exact: true }));
+  await all.getByLabel('Severity').selectOption({ label: 'Blocker' });
+  await findingsShow(qp, 'Showing 2 of 13 findings'); // F-1 and R-1
+  await all.getByLabel('Severity').selectOption({ label: 'All' });
+  await chip('Fixed').click();
+  await findingsShow(qp, 'Showing 5 of 13 findings');
+  await chip('Open').click();
+  await findingsShow(qp, 'Showing 2 of 13 findings');
+  const type = all.getByLabel('Type');
+  const security = await type.evaluate(s => [...s.options].map(o => o.text.trim()).find(t => t.startsWith('Security')));
+  await type.selectOption({ label: security });
+  await all.getByText('No findings match these filters.').waitFor();
+  await all.getByRole('button', { name: 'Clear filters' }).click();
+  await findingsShow(qp, 'Showing 13 of 13 findings');
+  // The page's Product filter applies to everything.
+  const product = qp.getByLabel('Product', { exact: true });
+  await product.selectOption({ label: (await product.evaluate(s => [...s.options].map(o => o.text.trim()))).find(o => o.startsWith('Budget Buddy')) });
+  await tile(qp, 'Stories checked').getByText(/\b1 test audit/).waitFor();
+  await qp.waitForFunction(() => [...document.querySelectorAll('main [role="status"]')].some(n => /^Showing 4 of (4|13) findings$/.test(n.textContent.trim())), null, { timeout: 5000 });
+  assert.equal(await qlSection(qp, 'Tests done').getByRole('heading', { level: 3, name: /^Tidy Tasks/ }).count(), 0);
+  await product.selectOption({ label: 'All products' });
+  // QL-3-5: the KPI screen's "Defects after completion" links here.
+  await qp.locator('#tabs').getByRole('link', { name: 'KPIs', exact: true }).click();
+  await tile(qp, 'Defects after completion').locator('a[href="#quality"]').first().waitFor({ timeout: 15000 });
+  await qp.context().close();
+});
+
+await step('QL-2-1 / TH-2-26: a product whose reports cannot be read says so; the rest still shows', async () => {
+  failBlobs.add(sha1('blob' + BB_AUDIT_1));
+  const p2 = await newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await p2.goto(URL0);
+    await p2.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+    slow.reports = 1500;
+    await p2.goto(URL0 + '#quality'); await p2.reload();
+    await p2.getByRole('status').filter({ hasText: 'Reading test audits and reviews…' }).first().waitFor({ timeout: 15000 });
+    assert.ok(await p2.locator('main [aria-busy="true"]').count() >= 1, 'aria-busy while reading');
+    await p2.getByText('Budget Buddy: its test reports could not be read. Press Refresh.').waitFor({ timeout: 30000 });
+    await qlSection(p2, 'Tests done').getByRole('heading', { level: 3, name: 'Tidy Tasks — 2 stories' }).waitFor();
+    // Refresh tries again: the report is read this time.
+    slow.reports = 0; failBlobs.clear();
+    await p2.locator('#refresh').click();
+    await qlSection(p2, 'Tests done').getByRole('heading', { level: 3, name: 'Budget Buddy — 1 story' }).waitFor({ timeout: 30000 });
+    assert.equal(await p2.getByText('Budget Buddy: its test reports could not be read. Press Refresh.').count(), 0);
+  } finally {
+    slow.reports = 0;
+    await p2.context().close();
+    failBlobs.clear();
+  }
+});
+
 // MODE-3 / MODE-4-2: department modes on the Organisation page, starting without company/modes.json: the built-in
 // modes are offered. Locators: the "Modes" section is a <section> with the h2 "Modes"; each mode is a .card with its
 // name as h3 and a "Switch to this mode" button; the current mode reads "Current mode: <name>" (or "Custom").
@@ -1376,6 +1782,135 @@ await step('MODE-5-3: mode names without Latin letters get valid, unique ids', a
   } finally { await p.context().close(); }
 });
 
+// ---------- Navigation (TH-2-11..2-14) ----------
+await step('QQ-R2-4: a question the team went ahead on by assumption is open, marked "Assumed — please confirm"', async () => {
+  // Recipe Planner gets one blocking question and one the team answered by assumption (a real shape: the default was shown
+  // to the CEO and not objected to). By now nothing else is open (Q-001's answer is sent; #3 has the CEO's reply).
+  const RP = 'apps/recipe-planner/docs/open-questions.md', old = textAt('app/recipe-planner', RP);
+  branchFrom('app/recipe-planner', 'app/recipe-planner', { [RP]: old.trimEnd() +
+    '\n\n## Q-004 [blocking] Which shops do we compare prices with?\n- Asked by: Product Owner · Stage: discover\n- Options: (a) the two big chains (b) every shop nearby\n- Answer: _pending_\n' +
+    '\n## Q-005 Should a week start on Monday?\n- Asked by: UX Designer · Stage: discover\n- Options: (a) Monday (recommended) (b) Sunday\n' +
+    '- Answer: **ASSUMPTION** (a): Monday, the usual default; shown to the CEO on 2026-12-16 and not objected to.\n' }, 'recipe planner questions');
+  const p2 = await newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await p2.goto(URL0);
+    await p2.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+    await p2.goto(URL0 + '#overview'); await p2.reload();
+    await waitingList(p2).filter({ hasText: /^Recipe Planner: 2 questions for you \(1 blocks the work\)/ }).waitFor({ timeout: 15000 }); // it counts
+    await p2.locator('#tabs').getByRole('link', { name: /^Questions, 2 open, 1 blocks? the work$/ }).waitFor();
+    await p2.goto(URL0 + '#questions?product=recipe-planner');
+    await qGroup(p2, OPEN).waitFor();
+    assert.equal(await qCount(p2, OPEN), 2, 'the assumed question is open');
+    const open = qGroup(p2, OPEN), text = await open.innerText();
+    assert.ok(text.indexOf('Q-004') >= 0 && text.indexOf('Q-004') < text.indexOf('Q-005'), `after the blocking one:\n${text}`);
+    await open.getByText('Assumed — please confirm', { exact: true }).waitFor();
+    assert.equal(await open.getByText('Assumed — please confirm', { exact: true }).count(), 1, 'only the assumed question has the pill');
+    assert.ok(text.includes('Monday, the usual default'), `the team's assumed answer is shown:\n${text}`);
+    assert.ok(!(await qGroup(p2, DONE).innerText()).includes('Should a week start on Monday?'), 'it is not in Answered');
+    assert.equal(await open.getByRole('button', { name: /^Answer(…|\.\.\.)$/ }).count(), 1, 'Answer… for Q-004 only');
+    const confirm = open.getByRole('button', { name: /^Confirm or change(…|\.\.\.)$/ });
+    assert.equal(await confirm.count(), 1);
+    await confirm.click();
+    const dialog = p2.getByRole('dialog');
+    await dialog.getByRole('heading', { name: 'Answer Q-005', level: 2 }).waitFor();
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await p2.screenshot({ path: join(SHOTS, 'questions-assumed.png'), fullPage: true });
+  } finally {
+    await p2.context().close();
+    branchFrom('app/recipe-planner', 'app/recipe-planner', { [RP]: old }, 'recipe planner questions back');
+  }
+});
+
+await step('TH-2-13: from 900px all nine sections show in one row, with no More', async () => {
+  const wide = await newPage({ viewport: { width: 900, height: 800 } });
+  try {
+    await wide.goto(URL0);
+    await wide.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+    await wide.goto(URL0 + '#overview'); await wide.reload();
+    await wide.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+    const tabs = await wide.evaluate(() => [...document.querySelectorAll('#tabs a, #tabs button')].filter(n => !n.closest('#more-menu') && n.checkVisibility())
+      .map(n => /^[A-Za-z]+/.exec(n.textContent.trim())[0]));
+    assert.deepEqual(tabs, ['Overview', 'Questions', 'Projects', 'Team', 'Quality', 'KPIs', 'Organisation', 'Workflows', 'Settings']);
+    const over = await wide.evaluate(() => { const t = document.getElementById('tabs'); return t.scrollWidth - t.clientWidth; });
+    assert.ok(over <= 0, `the tab row fits at 900px (overflow ${over}px)`);
+    const tops = await wide.evaluate(() => new Set([...document.querySelectorAll('#tabs a')].filter(n => !n.closest('#more-menu')).filter(n => n.checkVisibility()).map(n => Math.round(n.getBoundingClientRect().top))).size);
+    assert.equal(tops, 1, 'one row');
+  } finally { await wide.context().close(); }
+});
+
+await step('TH-2-12 / TH-2-14 / QS-3-1: on a phone, five equal tabs and a More menu; nothing scrolls sideways', async () => {
+  const phone = await newPage({ ...devices['Pixel 7'], viewport: { width: 360, height: 780 } });
+  try {
+    await phone.goto(URL0);
+    await phone.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+    await phone.goto(URL0 + '#overview'); await phone.reload();
+    await phone.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
+    await synced(phone);
+    // TH-2-14: by now every open item is answered or replied to (Q-001's answer is sent, #3 has the CEO's reply): no badge.
+    const plain = phone.locator('#tabs').getByRole('link', { name: 'Questions', exact: true });
+    assert.ok(await plain.isVisible(), 'nothing open: the tab is named just "Questions"');
+    assert.equal(await plain.locator('[aria-hidden="true"]').evaluateAll(ns => ns.filter(n => n.checkVisibility()).length), 0, 'and shows no badge');
+    // One conversation that waits for the CEO, so the badge shows.
+    issues.unshift({ number: 96, title: '[factory] Next step for budget-buddy', body: 'Run the /factory skill for budget-buddy.', state: 'open', labels: [{ name: 'factory-command' }],
+      user: { login: 'ceo' }, comments: 1, created_at: '2026-12-17T09:00:00Z', updated_at: '2026-12-17T09:20:00Z', html_url: 'https://github.com/o/Factory/issues/96' });
+    comments.set(96, [{ user: { login: 'claude[bot]' }, body: 'Question 1: split by income or equally? (a) by income (b) equally. Recommendation: (b).', updated_at: '2026-12-17T09:20:00Z' }]);
+    await phone.reload();
+    await phone.locator('#tabs').getByRole('link', { name: 'Questions, 1 open', exact: true }).waitFor({ timeout: 15000 });
+    const tabs = await phone.evaluate(() => [...document.querySelectorAll('#tabs a, #tabs button')].filter(n => !n.closest('#more-menu') && n.checkVisibility())
+      .map(n => ({ name: /^[A-Za-z]+/.exec(n.textContent.trim())[0], w: n.getBoundingClientRect().width })));
+    assert.deepEqual(tabs.map(t => t.name), ['Overview', 'Questions', 'Projects', 'Team', 'More']);
+    const ws = tabs.map(t => t.w);
+    assert.ok(Math.max(...ws) - Math.min(...ws) <= 1, `equal tabs: ${ws.join(', ')}`);
+    const questions = phone.locator('#tabs').getByRole('link', { name: /^Questions, \d+ open/ });
+    assert.ok(await questions.isVisible(), 'the Questions tab, with its count in the name');
+    assert.equal(await questions.locator('[aria-hidden="true"]').first().evaluate(n => getComputedStyle(n).position), 'absolute', 'the phone badge does not widen the tab');
+    const more = phone.locator('#tabs').getByRole('button', { name: 'More', exact: true });
+    assert.equal(await more.getAttribute('aria-haspopup'), 'true');
+    assert.notEqual(await more.getAttribute('aria-current'), 'page', 'More is not current on the Overview');
+    const menu = phone.locator('#more-menu');
+    const isOpen = () => menu.evaluate(n => n.matches(':popover-open'));
+    await more.click();
+    assert.equal(await isOpen(), true, 'More opens the menu');
+    const links = menu.getByRole('link');
+    assert.equal(await links.count(), 5);
+    const help = { Quality: 'Tests done and problems found', KPIs: 'Speed, cost and savings', Organisation: 'Departments and agents, on or off',
+      Workflows: 'Who does what, and when', Settings: 'GitHub connection' };
+    for (const [name, line] of Object.entries(help)) {
+      const l = menu.getByRole('link', { name: new RegExp(`^${name}\\b`) });
+      assert.ok((await l.innerText()).includes(line), `${name}: "${line}"`);
+      assert.ok((await l.boundingBox()).height >= 48, `${name} is at least 48px tall`);
+    }
+    await phone.keyboard.press('Escape');
+    assert.equal(await isOpen(), false, 'Escape closes it');
+    await more.click();
+    await menu.getByRole('link', { name: /^Quality\b/ }).click();
+    await phone.getByRole('heading', { name: 'Quality', level: 1 }).waitFor();
+    assert.equal(new URL(phone.url()).hash, '#quality');
+    assert.equal(await isOpen(), false, 'navigating closes the menu');
+    assert.equal(await more.getAttribute('aria-current'), 'page', 'More is current on a More page');
+    assert.equal(await menu.locator('a[href="#quality"]').getAttribute('aria-current'), 'page', 'and so is Quality in the menu');
+    // TH-2-24: below 640px each story of "Tests done" is a card, not a wide table.
+    const cell = phone.locator('td[data-label]').first();
+    await cell.waitFor({ timeout: 15000 });
+    assert.notEqual(await cell.evaluate(n => getComputedStyle(n).display), 'table-cell', 'cells are label–value lines');
+    assert.ok((await phone.locator('td[data-label]').evaluateAll(ns => ns.map(n => n.dataset.label))).includes('Test audit'));
+    let wide = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    assert.ok(wide <= 0, `Quality: no sideways scrolling (overflow ${wide}px)`);
+    await phone.screenshot({ path: join(SHOTS, 'phone-quality.png'), fullPage: true });
+    await questions.click();
+    await phone.getByRole('heading', { name: 'Questions', level: 1 }).waitFor();
+    assert.notEqual(await more.getAttribute('aria-current'), 'page');
+    wide = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    assert.ok(wide <= 0, `Questions: no sideways scrolling (overflow ${wide}px)`);
+    await phone.screenshot({ path: join(SHOTS, 'phone-questions.png'), fullPage: true });
+  } finally {
+    await phone.context().close();
+    const i = issues.findIndex(x => x.number === 96); if (i >= 0) issues.splice(i, 1);
+    comments.delete(96);
+  }
+});
+
 await step('phone layout', async () => {
   const phone = await newPage({ ...devices['Pixel 7'] });
   await phone.goto(URL0);
@@ -1385,13 +1920,15 @@ await step('phone layout', async () => {
   const overflow = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   assert.ok(overflow <= 0, `no sideways scrolling (overflow ${overflow}px)`);
   await phone.screenshot({ path: join(SHOTS, 'phone-overview.png'), fullPage: true });
-  await phone.getByRole('link', { name: 'Organisation' }).click();
+  await phone.locator('#tabs').getByRole('button', { name: 'More', exact: true }).click(); // UX note 8: behind More below 900px
+  await phone.locator('#more-menu').getByRole('link', { name: /^Organisation\b/ }).click();
   await phone.getByRole('heading', { name: 'Organisation' }).waitFor();
   await phone.screenshot({ path: join(SHOTS, 'phone-organisation.png') });
   await phone.getByRole('link', { name: 'Projects' }).click();
   await phone.getByRole('heading', { name: 'Projects' }).waitFor();
   await phone.screenshot({ path: join(SHOTS, 'phone-projects.png') });
-  await phone.getByRole('link', { name: 'Workflows' }).click();
+  await phone.locator('#tabs').getByRole('button', { name: 'More', exact: true }).click();
+  await phone.locator('#more-menu').getByRole('link', { name: /^Workflows\b/ }).click();
   await phone.getByRole('button', { name: 'Build one story (TDD loop)', exact: true }).click();
   await phone.locator('.who-inline', { hasText: 'Test Engineer' }).first().waitFor();
   const wide = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);

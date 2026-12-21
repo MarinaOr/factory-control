@@ -4,8 +4,10 @@ import {
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, whereNote, isSessionBranch, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
-  answerTitle, answerSent, answerRequest, andList, neverSkipped, validateModes, agentModel, MODEL_LABEL
+  answerTitle, answerSent, answerRequest, andList, neverSkipped, validateModes, agentModel, MODEL_LABEL,
+  parseQuestions, parseDecisions, questionBoard
 } from './model.js';
+import { parseReport, qualitySummary, ownerIds, FINDING_CATEGORIES } from './quality.js';
 import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from './modes.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
@@ -71,7 +73,7 @@ const state = {
   cfg: loadCfg(), gh: null, data: null, loading: null,
   org: null, orgDirty: false, newFiles: {}, orgAsks: [], activity: new Map(), boardFilter: 'all', boardNext: false, typeFilter: 'all',
   wf: null, wfDirty: false, wfSel: 'product', wfEdit: false, wfAgent: 'developer', wfErrors: [],
-  kpi: null, kpiPeriod: '30'
+  kpi: null, kpiPeriod: '30', quality: null, qlProduct: '', qlType: '', qlSev: '', qlStatus: '', qSearch: '', qShowAll: false
 };
 
 function loadCfg() { try { return JSON.parse(localStorage.getItem(CFG_KEY)) || {}; } catch { return {}; } }
@@ -135,12 +137,19 @@ async function load() {
     let factory = {};
     if (best.factory) { try { factory = JSON.parse(await gh.blob(best.factory)); } catch { /* keep defaults */ } }
     const statuses = await pool(best.stories, 6, async s => storyStatus(await gh.blob(s)));
-    const [questions, backlog, alphaLog] = await Promise.all(['docs/open-questions.md', 'docs/backlog.md', 'docs/alpha-log.md'].map(rel => textOf(best, base, rel)));
+    const [backlog, alphaLog] = await Promise.all(['docs/backlog.md', 'docs/alpha-log.md'].map(rel => textOf(best, base, rel)));
+    // The questions and decisions: a file that can't be read is said on the Questions screen; the rest still loads.
+    let allQuestions = [], decisions = [], questionsProblem = null;
+    try {
+      const [oq, dec] = await Promise.all(['docs/open-questions.md', 'docs/decisions.md'].map(rel => textOf(best, base, rel)));
+      allQuestions = parseQuestions(oq); decisions = parseDecisions(dec);
+    } catch (e) { questionsProblem = errText(e); }
+    const decided = new Set(decisions.map(x => x.id));
     return {
       ...best, name: factory.name || best.slug, type: known(factory.type) || '', domain: known(factory.domain) || '',
       regulated: factory.regulated, personalData: factory.personal_data,
       branches: copies.map(c => c.branch), storiesTotal: statuses.length, storiesDone: statuses.filter(s => s === 'done').length,
-      questions: openQuestions(questions), backlogWritten: isWritten('docs/backlog.md', backlog), alphaLogWritten: isWritten('docs/alpha-log.md', alphaLog)
+      allQuestions, decisions, questionsProblem, questions: allQuestions.filter(q => q.status !== 'answered' && !decided.has(q.id)), backlogWritten: isWritten('docs/backlog.md', backlog), alphaLogWritten: isWritten('docs/alpha-log.md', alphaLog)
     };
   });
   const videoList = await pool([...videos.values()], 4, async copies => {
@@ -238,17 +247,17 @@ function viewOverview() {
     el('h1', {}, `Stage ${s.n} of ${stages.at(-1)?.n ?? 5}: ${s.name}`),
     el('p', { style: 'margin-top:10px' }, el('a', { class: 'pill modepill', href: '#organisation', title: 'Which departments are on: change it on the Organisation page' },
       `Mode: ${modeOfOrg(d.org, modeList(d))?.name || 'Custom'}`)),
-    el('p', { class: 'muted', style: 'margin-top:10px;max-width:62ch' }, s.meaning, ' Includes products still on their branches.'),
+    el('section', { class: 'section' },
+      el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : 'Nothing is waiting for you'),
+      ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')])),
+    portfolio(),
+    el('section', { class: 'section duo' }, performanceCard(), qualityCard()),
+    el('p', { class: 'muted', style: 'margin-top:32px;max-width:62ch' }, s.meaning, ' Includes products still on their branches.'),
     el('div', { class: 'kpis' },
       [[d.org.departments.length, 'departments'], [active === agents.length ? agents.length : `${active}/${agents.length}`, 'agents active'],
        [d.products.length, 'products'], [d.videos.length, 'videos'], [d.waiting.length + d.pulls.length, 'decisions and PRs for you'],
        [`Ring ${maxRing}`, `furthest release: ${ringName(d, maxRing).toLowerCase()}`]].map(([v, l]) => el('div', { class: 'kpi' }, el('b', {}, v), el('span', {}, l)))),
     el('div', { class: 'ladder', style: 'margin-top:18px' }, stages.map(x => el('div', { class: x.n < s.n ? 'past' : x.n === s.n ? 'now' : '' }, `${x.n} · ${x.name}`))),
-    performanceCard(),
-    portfolio(),
-    el('section', { class: 'section' },
-      el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : 'Nothing is waiting for you'),
-      ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')])),
     el('section', { class: 'section' },
       el('h2', {}, `Pull requests to review: ${d.pulls.length}`),
       ...(d.pulls.length ? d.pulls.map(pr => el('div', { class: 'item' },
@@ -263,14 +272,14 @@ function viewOverview() {
 }
 
 function waitingRow(w) {
-  return el('div', { class: 'item' }, el('div', { class: 'what' }, w.text), el('div', { class: 'row' }, ...waitingActions(w)));
+  return el('div', { class: `item${w.blocking ? ' blocks' : ''}` }, el('div', { class: 'what' }, w.text), el('div', { class: 'row' }, ...waitingActions(w)));
 }
 
 // Items you act on in another page link there (the product, video or conversation).
 const OPEN_LABEL = { questions: 'Answer…', backlog: 'Review the backlog', alpha: 'Open the product', testers: 'Open the product', 'video-step': 'Read it', post: 'Open the video', reply: 'Reply' };
 
 function waitingActions(w) {
-  if (w.href) return [el('a', { class: 'buttonlike small', href: w.href }, OPEN_LABEL[w.kind] || 'Open')];
+  if (w.href) return [el('a', { class: `buttonlike small${w.kind === 'questions' ? ' primary' : ''}`, href: w.href }, OPEN_LABEL[w.kind] || 'Open')];
   if (w.kind === 'gate') {
     const gate = waitingGate(w.product.stage);
     return [el('button', { class: 'small', type: 'button', onclick: e => {
@@ -810,7 +819,8 @@ function activityFor(p) {
     const stories = (await pool(storyFiles, 6, async ([path, sha]) => ({ ...parseStory(await readBlob(sha), path), path })))
       .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
     const oq = files.find(([path]) => path === `${base}docs/open-questions.md`);
-    const questions = oq ? openQuestions(await readBlob(oq[1])) : [];
+    const decided = new Set((p.decisions || []).map(x => x.id)); // a question already in decisions.md is answered
+    const questions = oq ? openQuestions(await readBlob(oq[1])).filter(q => !decided.has(q.id)) : [];
     // A question whose answer is already sent no longer waits for the CEO (it stays listed, marked sent).
     const unanswered = questions.filter(q => !answerSent(state.data.commands, p.slug, q));
     const args = { product: p, docs, stories, questions: unanswered, workflows: state.data.workflows, org: state.data.org };
@@ -842,38 +852,236 @@ function nowCard(p, a) {
         el('a', { href: docHref(p.branch, `apps/${p.slug}/docs/open-questions.md`) }, `${a.questions.length}${a.questions.some(q => q.blocking) ? ` (${a.questions.filter(q => q.blocking).length} blocking)` : ''}`)) : null,
       p.lastLog ? el('div', {}, el('span', { class: 'muted small' }, 'Latest'), el('span', {}, `${p.lastLog.date}: ${p.lastLog.text}`)) : null),
     a.questions.length ? el('div', { class: 'questions' },
-      el('h3', {}, `The team asks you (${a.questions.length})`),
+      el('div', { class: 'spread' }, el('h3', {}, `The team asks you (${a.questions.length})`),
+        el('a', { class: 'small', href: `#questions?product=${encodeURIComponent(p.slug)}` }, 'See all questions, answered too')),
       el('ul', {}, a.questions.map(q => el('li', {},
-        el('div', {}, el('b', {}, `${q.id} `), q.blocking ? el('span', { class: 'pill acc' }, 'Blocking') : null, ' ', q.title),
+        el('div', {}, el('b', {}, `${q.id} `), q.blocking ? el('span', { class: 'pill bad' }, 'Blocks the work') : null, q.assumed ? [' ', assumedPill()] : null, ' ', q.title,
+          q.assumed && q.answer ? el('p', { class: 'muted small' }, `The team went ahead with: ${assumedText(q.answer)}`) : null),
         answerControl(p, q))))) : null
   ];
 }
+
+// A question the team went ahead on by assumption still waits for the CEO to confirm or change it.
+const assumedPill = () => el('span', { class: 'pill warn' }, 'Assumed — please confirm');
+const assumedText = answer => String(answer || '').replace(/^\s*assumption\b\s*[:—–-]?\s*/i, '');
+const answerWord = q => (q.assumed ? 'Confirm or change…' : 'Answer…');
 
 // "Answer…", or a link to the answer already sent (so a question is not answered twice by two parallel runs).
 function answerControl(p, q) {
   const sent = answerSent(state.data.commands, p.slug, q);
   if (sent) return el('a', { href: `#thread-${sent.number}` }, `Answer sent (#${sent.number})`);
-  return el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, 'Answer…');
+  return el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, answerWord(q));
 }
 
 // Answer one open question: sent to the Chief of Staff as a command, who records it in decisions.md and continues.
+// The options "(a) … (b) …" become quick picks that fill the answer box; the CEO can still write freely.
+function optionsOf(text) {
+  const src = String(text || ''), out = [];
+  let at = src.search(/\(a\)\s/), letter = 'a';
+  while (at >= 0) {
+    const next = String.fromCharCode(letter.charCodeAt(0) + 1), rest = src.slice(at + 3);
+    const end = rest.search(new RegExp(`\\(${next}\\)\\s`));
+    out.push({ letter, text: (end >= 0 ? rest.slice(0, end) : rest).trim() });
+    if (end < 0) break;
+    at += 3 + end; letter = next;
+  }
+  return out.length >= 2 ? out : [];
+}
+// An option's first clause: up to the first ";" or "(" or 110 characters.
+function firstClause(text) {
+  const cut = text.search(/[;(]/), n = Math.min(cut >= 0 ? cut : text.length, 110);
+  const clause = text.slice(0, n).trim().replace(/[,:—–-]+$/, '').trim();
+  const left = text.slice(n).replace(/\(recommended[^)]*\)/ig, '').replace(/[\s.,;:()—–-]/g, '');
+  return { clause, more: Boolean(left) };
+}
+// An agent id as its title ("product-owner" → "Product Owner").
+function whoName(id) {
+  const t = agentTitle(state.data.org, id);
+  return t !== id ? t : String(id || '').replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+const capital = s => (s ? s[0].toUpperCase() + s.slice(1) : s);
+
 function answerDialog(p, q) {
-  const text = el('textarea', { id: 'answer-text', style: 'min-height:120px', placeholder: 'Your answer in plain words, e.g. “(b): no reminders in the alpha.”' });
+  const errorId = 'answer-error';
+  const text = el('textarea', { id: 'answer-text', style: 'min-height:120px', 'aria-describedby': errorId });
+  const error = el('p', { id: errorId, class: 'bad small', role: 'alert', hidden: true });
+  const opts = optionsOf(q.options || '');
+  const picks = opts.map(o => {
+    const { clause, more } = firstClause(o.text);
+    const b = el('button', { type: 'button', class: 'option', 'aria-pressed': 'false', onclick: () => {
+      for (const x of picks) x.setAttribute('aria-pressed', String(x === b));
+      text.value = `(${o.letter}) ${clause}`; text.focus();
+      text.removeAttribute('aria-invalid'); error.hidden = true;
+    } }, `(${o.letter}) ${clause}${more ? '…' : ''}`, /recommended/i.test(o.text) ? [' ', el('span', { class: 'pill info' }, 'Recommended')] : null);
+    return b;
+  });
+  const meta = [p.name, q.askedBy ? `asked by ${whoName(q.askedBy)}` : ''].filter(Boolean).join(' · ');
   openDialog(close => [
-    el('h2', {}, `Answer ${q.id} for ${p.name}`),
+    el('h2', {}, `Answer ${q.id}`),
+    el('p', { class: 'muted small' }, meta),
     el('p', {}, el('b', {}, q.title)),
-    q.details ? mdBlock(q.details, p.branch, `apps/${p.slug}/docs/open-questions.md`) : null,
-    el('label', {}, 'Your answer', text),
+    q.assumed && q.answer ? el('p', { class: 'small' }, assumedPill(), ' The team went ahead with: ', assumedText(q.answer)) : null,
+    q.details ? el('details', { class: 'full', open: q.details.length < 600 }, el('summary', {}, 'Read the full question'),
+      mdBlock(q.details, p.branch, `apps/${p.slug}/docs/open-questions.md`)) : null,
+    picks.length ? el('fieldset', { class: 'pick options' }, el('legend', {}, 'Pick an option'), picks) : null,
+    el('label', {}, 'Your answer — pick an option above or write your own; you can add a reason.', text),
+    error,
     el('p', { class: 'muted small' }, 'The Chief of Staff writes it into the product’s decisions and continues the work.'),
     el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
       el('button', { type: 'button', onclick: async e => {
-        if (!text.value.trim()) { toast('Write your answer first.', true); return; }
-        if (!await sendCommand(answerTitle(p.slug, q), answerRequest(p.slug, q, text.value, p.branch), e.currentTarget)) return;
-        close();
+        if (!text.value.trim()) {
+          error.textContent = 'Write your answer first, or pick an option.'; error.hidden = false;
+          text.setAttribute('aria-invalid', 'true'); text.focus(); return;
+        }
+        const issue = await sendCommand(answerTitle(p.slug, q), answerRequest(p.slug, q, text.value, p.branch), e.currentTarget);
+        if (!issue) return;
+        close(); $('dialog-form').replaceChildren();
+        toast(`Answer sent to the team (#${issue.number}).`);
         state.activity.delete(p.slug); // its tasks change: the question no longer waits for you
         route();
-      } }, 'Send'))
+      } }, 'Send answer'))
   ]);
+}
+
+// ---------- Questions: everything the team asked, open, sent and answered ----------
+// questionBoard over every product whose files could be read.
+const questionItems = d => questionBoard({
+  products: d.products.filter(p => !p.questionsProblem).map(p => ({ slug: p.slug, name: p.name, questions: p.allQuestions || [], decisions: p.decisions || [] })),
+  commands: d.commands, login: state.cfg.login
+});
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const dayText = iso => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || ''); return m ? `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]} ${m[1]}` : ''; };
+const blocksText = n => `${n} ${n === 1 ? 'blocks' : 'block'} the work`;
+
+// The Questions tab counts the open items (open questions and replies awaited); its name says it in words.
+function updateQuestionsTab() {
+  const link = document.querySelector('#tabs a[data-tab="questions"]'), badge = link?.querySelector('.badge');
+  if (!link || !badge) return;
+  const open = state.data ? questionItems(state.data).filter(i => i.state === 'open') : [];
+  const blocking = open.filter(i => i.blocking).length;
+  link.setAttribute('aria-label', open.length ? `Questions, ${open.length} open${blocking ? `, ${blocksText(blocking)}` : ''}` : 'Questions');
+  badge.textContent = open.length ? String(open.length) : '';
+  badge.hidden = !open.length;
+  badge.classList.toggle('bad', blocking > 0);
+}
+
+// A text that is clamped to two lines, with a toggle to read all of it.
+function clamped(text, more, tag = 'p', cls = '') {
+  const body = el(tag, { class: `clamp ${cls}`.trim() }, text);
+  const toggle = el('button', { type: 'button', class: 'linkish small', 'aria-expanded': 'false', onclick: () => {
+    const open = body.classList.toggle('open'); toggle.setAttribute('aria-expanded', String(open)); toggle.textContent = open ? 'Show less' : more;
+  } }, more);
+  return [body, text.length > 120 ? toggle : null];
+}
+
+function questionCard(i) {
+  const d = state.data, p = d.products.find(x => x.slug === i.product.slug);
+  if (i.kind === 'reply') {
+    return el('div', { class: 'qcard card' },
+      el('p', { class: 'qline muted small' }, i.product.name, ' · ', el('span', { class: 'pill info' }, 'Conversation')),
+      el('p', { class: 'qtitle' }, i.title),
+      el('p', { class: 'muted small' }, `The Chief of Staff asked in #${i.issue.number}`),
+      el('div', { class: 'row' }, el('a', { class: 'buttonlike small primary', href: `#thread-${i.issue.number}` }, 'Reply')));
+  }
+  const q = i.question;
+  const asked = [q.askedBy ? `Asked by ${whoName(q.askedBy)}` : '', capital(q.stage), q.affects ? `Affects ${q.affects}` : ''].filter(Boolean).join(' · ');
+  if (i.state === 'sent') {
+    return el('div', { class: 'qcard card sent' },
+      el('p', { class: 'qline muted small' }, i.product.name, ' · ', el('span', { class: 'qid' }, i.id), ' · ', el('span', { class: 'pill info' }, 'Answer sent')),
+      el('p', { class: 'qtitle' }, i.title),
+      i.answer ? el('div', {}, el('p', { class: 'small' }, 'Your answer:'), ...clamped(i.answer, 'Show more', 'blockquote', 'answer')) : null,
+      el('p', {}, el('a', { href: `#thread-${i.issue.number}` }, `See the conversation (#${i.issue.number})`)));
+  }
+  return el('div', { class: `qcard card${i.blocking ? ' blocks' : ''}` },
+    el('p', { class: 'qline muted small' }, i.product.name, ' · ', el('span', { class: 'qid' }, i.id), i.blocking ? [' · ', el('span', { class: 'pill bad' }, 'Blocks the work')] : null,
+      i.assumed ? [' · ', assumedPill()] : null),
+    el('p', { class: 'qtitle' }, i.title),
+    asked ? el('p', { class: 'muted small' }, asked) : null,
+    i.assumed && i.answer ? el('div', {}, el('p', { class: 'small' }, 'The team went ahead with:'), ...clamped(assumedText(i.answer), 'Show more', 'blockquote', 'answer')) : null,
+    el('div', { class: 'row' }, p ? el('button', { class: 'small', type: 'button', onclick: () => answerDialog(p, q) }, answerWord(q)) : null),
+    q.details ? el('details', { class: 'full' }, el('summary', {}, 'Read the full question'), mdBlock(q.details, p?.branch || 'main', `apps/${i.product.slug}/docs/open-questions.md`)) : null);
+}
+
+function answeredRow(i) {
+  const main = i.title || i.answer;
+  return el('li', { class: 'qdone' },
+    el('p', { class: 'qtitle' }, el('span', { class: 'sr' }, 'Answered '), el('span', { class: 'tick', 'aria-hidden': 'true' }, '✓'), ' ', el('span', { class: 'qid' }, i.id), ' ', main),
+    i.title && i.answer ? clamped(i.answer, 'Read the full answer', 'p', 'muted small') : null,
+    el('p', { class: 'muted small' }, `${i.product.name} · ${dayText(i.answeredOn) || 'date not recorded'}`));
+}
+
+// A control with its own label element, so the label's text is exactly its name.
+const labelled = (text, control, cls = '') => el('div', { class: `field ${cls}`.trim() }, el('label', { for: control.id }, text), control);
+
+const COMPANY_FILTER = 'company';
+function viewQuestions(params) {
+  const d = state.data; if (!d) return needsSetup();
+  const all = questionItems(d);
+  let product = params.get('product') || '';
+  const known = product === COMPANY_FILTER || d.products.some(p => p.slug === product);
+  if (!known) product = '';
+  const inProduct = i => !product || (product === COMPANY_FILTER ? !i.product.slug : i.product.slug === product);
+  const openOf = slug => all.filter(i => i.state === 'open' && i.product.slug === slug).length;
+  const select = el('select', { id: 'q-product' },
+    el('option', { value: '' }, 'All products'),
+    d.products.map(p => el('option', { value: p.slug, selected: p.slug === product }, `${p.name} — ${openOf(p.slug)} open`)),
+    el('option', { value: COMPANY_FILTER, selected: product === COMPANY_FILTER }, 'Company'));
+  const search = el('input', { id: 'q-search', type: 'search', placeholder: 'Q-number or words in the question or answer', value: state.qSearch || '' });
+  const clear = el('button', { type: 'button', class: 'linkish small' }, 'Clear');
+  const status = el('p', { class: 'muted small', role: 'status' });
+  const summary = el('p', { class: 'qsummary' });
+  const groups = el('div', { class: 'qgroups' });
+  const productName = () => (product === COMPANY_FILTER ? 'Company' : d.products.find(p => p.slug === product)?.name || '');
+  const draw = () => {
+    const words = search.value.trim().toLowerCase();
+    const matches = i => !words || [i.id, i.title, i.answer].some(t => String(t || '').toLowerCase().includes(words));
+    const scoped = all.filter(inProduct), shown = scoped.filter(matches);
+    const open = shown.filter(i => i.state === 'open'), sent = shown.filter(i => i.state === 'sent'), done = shown.filter(i => i.state === 'answered');
+    const counts = s => scoped.filter(i => i.state === s).length;
+    summary.replaceChildren(el('a', { href: '#q-open', onclick: jump('q-open') }, el('b', {}, `${counts('open')} open`)), ' · ',
+      el('a', { href: '#q-sent', onclick: jump('q-sent') }, `${plural(counts('sent'), 'answer on its way', 'answers on their way')}`), ' · ',
+      el('a', { href: '#q-done', onclick: jump('q-done') }, `${counts('answered')} answered`));
+    status.textContent = `Showing ${shown.length} of ${all.length}`;
+    clear.hidden = !product && !words;
+    const answeredTotal = all.filter(i => i.state === 'answered').length;
+    const group = (id, name, about, items, empty, body) => el('section', { class: 'group', id },
+      el('h2', {}, `${name} (${items.length})`), el('p', { class: 'muted small' }, about),
+      items.length ? body(items) : el('p', { class: 'muted' }, words ? 'No question in this group matches the search.' : empty));
+    const shownDone = state.qShowAll ? done : done.slice(0, 20);
+    groups.replaceChildren(...[
+      words && !shown.length ? el('div', { class: 'card notice' }, el('p', {}, `No question matches “${search.value.trim()}”.`),
+        el('div', { class: 'row' }, el('button', { type: 'button', class: 'ghost small', onclick: () => { search.value = ''; state.qSearch = ''; draw(); search.focus(); } }, 'Clear the search'))) : null,
+      group('q-open', 'Open — waiting for you', 'The team can\'t decide these without you. Questions that block the work come first.', open,
+        product ? `No open questions for ${productName()}.` : `Nothing waits for you. ${plural(answeredTotal, 'question is', 'questions are')} answered.`,
+        items => el('div', { class: 'qlist' }, items.map(questionCard))),
+      group('q-sent', 'Answer sent — the team will record it', 'You answered. The Chief of Staff writes it into the product\'s decisions on its next run.', sent,
+        'No answers on their way.', items => el('div', { class: 'qlist' }, items.map(questionCard))),
+      group('q-done', 'Answered', 'Decided and recorded in the product\'s decisions.', done, 'No answered questions yet.',
+        items => el('div', {}, el('ul', { class: 'qdonelist' }, shownDone.map(answeredRow)),
+          items.length > shownDone.length ? el('button', { type: 'button', class: 'ghost small', onclick: () => { state.qShowAll = true; draw(); } }, `Show all ${items.length}`) : null))
+    ].filter(Boolean));
+  };
+  const jump = id => e => { e.preventDefault(); $(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+  select.addEventListener('change', () => {
+    product = select.value; state.qShowAll = false;
+    replaceHash(product ? `#questions?product=${encodeURIComponent(product)}` : '#questions');
+    draw();
+  });
+  search.addEventListener('input', () => { state.qSearch = search.value; draw(); });
+  clear.addEventListener('click', () => {
+    product = ''; select.value = ''; search.value = ''; state.qSearch = ''; replaceHash('#questions'); draw();
+  });
+  draw();
+  const unreadable = d.products.filter(p => p.questionsProblem);
+  return el('div', {},
+    el('h1', {}, 'Questions'),
+    el('p', { class: 'muted lead' }, 'What the team asked you, and what you decided. Answer the open ones to keep the work moving.'),
+    ...unreadable.map(p => el('div', { class: 'item late', style: 'margin-top:16px' }, el('div', { class: 'what' }, `${p.name}: its questions could not be read. Press Refresh.`))),
+    all.length || unreadable.length ? [
+      summary,
+      el('div', { class: 'row filters' }, labelled('Product', select), labelled('Search', search, 'grow'), clear),
+      status, groups
+    ] : el('p', { class: 'muted pad' }, 'No questions yet. When the team needs a decision from you, it shows up here.'));
 }
 
 // A link to one of the product's documents, marked written or not yet.
@@ -1373,7 +1581,7 @@ function kpiTiles(s, k) {
       'Median tokens one change used, all four kinds together.'),
     tile('Defects after completion', formatPercent(st.defectRate),
       `${st.doneFeatures ? `${plural(st.defects, 'bug', 'bugs')} in ${plural(st.doneFeatures, 'done story', 'done stories')}` : 'no done stories yet'} · all-time`,
-      `Bugs found in stories that were already done, per done story. Lower is better.${unread}`),
+      [`Bugs found in stories that were already done, per done story. Lower is better.${unread} `, el('a', { href: '#quality' }, 'See tests and findings')]),
     tile('First-pass yield', formatPercent(st.firstPassYield),
       `${st.withRounds ? `${st.firstPass} of ${st.withRounds} done stories built in one round` : 'no done story says its build rounds yet'}${st.noRounds ? ` (${plural(st.noRounds, 'done story does', 'done stories do')} not say)` : ''} · all-time`,
       `Done stories that passed tests and review the first time. Higher is better.${unread}`),
@@ -1471,9 +1679,235 @@ function performanceCard() {
       n(formatCount(s.tokensMedian), s.tokensMedian === null ? `tokens per change: ${k.runs.none ? 'no run data yet' : 'no runs yet'}` : 'tokens per change (median)'),
       n(formatPercent(k.story.defectRate), 'defects after completion'));
   }, () => numbers.replaceChildren(el('p', { class: 'muted small' }, 'The numbers could not be read. Open KPIs to try again.')));
-  return el('section', { class: 'section' }, el('div', { class: 'card perf' },
+  return el('div', { class: 'card perf' },
     el('div', { class: 'spread' }, el('h2', {}, 'Performance'), el('a', { href: '#kpis' }, 'All KPIs')),
-    el('p', { class: 'muted small' }, 'Last 30 days. Defects are all-time.'), numbers));
+    el('p', { class: 'muted small' }, 'Last 30 days. Defects are all-time.'), numbers);
+}
+
+// ---------- Quality: test audits and code reviews ----------
+// Read once per load of the company, never in load(): when the Quality screen opens, or in the background after the
+// Overview has drawn. The blob cache keeps each report, so opening Quality after the Overview reads nothing again.
+const REPORT_RE = /\/docs\/(audits|reviews)\/(STORY-[^/]+)\.md$/;
+async function readProductReports(p) {
+  const files = (p.files || []).filter(([path]) => path.startsWith(`apps/${p.slug}/docs/`) && REPORT_RE.test(path));
+  try {
+    const reports = await pool(files, 6, async ([path, sha]) => {
+      const kind = REPORT_RE.exec(path)[1] === 'audits' ? 'audit' : 'review';
+      return { ...parseReport(await readBlob(sha), kind, path), kind, product: p.name, slug: p.slug, branch: p.branch, path };
+    });
+    return { slug: p.slug, name: p.name, branch: p.branch, reports };
+  } catch (e) { return { slug: p.slug, name: p.name, branch: p.branch, reports: [], error: errText(e) }; }
+}
+function loadQuality() {
+  const d = state.data;
+  if (state.quality?.data === d) return state.quality.promise;
+  const promise = pool(d.products, 4, readProductReports).then(products => ({ products, reports: products.flatMap(p => p.reports) }));
+  state.quality = { data: d, promise, value: null };
+  const mine = state.quality;
+  promise.then(v => { mine.value = v; }, () => { if (state.quality === mine) state.quality = null; });
+  return promise;
+}
+
+const ghBlob = (branch, path) => `https://github.com/${state.cfg.owner}/${state.cfg.repo}/blob/${String(branch).split('/').map(encodeURIComponent).join('/')}/${path}`;
+const pct = n => (typeof n === 'number' ? `${Math.round(n * 10) / 10}%` : '—');
+const SEV_LABEL = { blocker: 'Blocker', major: 'Major', minor: 'Minor', nit: 'Nit', unrated: 'Not rated' };
+const SEV_PILL = { blocker: 'bad', major: 'warn', minor: 'quiet', nit: 'quiet', unrated: 'quiet' };
+const KIND_WORD = { audit: 'test audit', review: 'code review' };
+const sevPill = f => el('span', { class: `pill ${SEV_PILL[f.severity]}` }, SEV_LABEL[f.severity]);
+const statusPill = f => (f.status === 'fixed' ? el('span', { class: 'pill ok' }, '✓ Fixed')
+  : f.status === 'accepted' ? el('span', { class: 'pill quiet' }, 'Accepted')
+    : el('span', { class: `pill ${f.blocking ? 'bad' : 'warn'}` }, f.blocking ? 'Open · blocks the work' : 'Open'));
+const verdictPill = r => (!r ? el('span', { class: 'pill quiet' }, 'Not yet')
+  : r.passed ? el('span', { class: 'pill ok' }, r.kind === 'audit' ? '✓ Passed' : '✓ Approved')
+    : el('span', { class: `pill ${r.kind === 'audit' ? 'bad' : 'warn'}` }, r.kind === 'audit' ? 'Failed' : 'Changes asked'));
+// The org's members as [{ id, title }], so an owner text is read as the agents it names.
+const orgAgents = () => (state.data?.org?.departments || []).flatMap(dep => dep.members || []).map(m => ({ id: m.id, title: m.title || m.id }));
+const ownersText = owner => { const ids = ownerIds(owner, orgAgents()); return ids.length ? ids.map(whoName).join(', ') : String(owner || '').trim(); };
+
+function guide() {
+  const line = (term, text) => el('p', {}, el('b', {}, term), ' ', text);
+  return el('details', { class: 'guide' }, el('summary', {}, 'What the words mean'),
+    el('div', { class: 'stack', style: 'gap:6px;margin-top:8px' },
+      line('Test audit:', 'an independent check that the tests are right and can really fail (Test Auditor).'),
+      line('Code review:', 'an independent read of the code for bugs, security and design (Code & Security Reviewer).'),
+      line('Round:', 'one try. If a check asks for changes, the team fixes them and it is checked again. At most 3 rounds, then you are asked.'),
+      line('Acceptance criterion (AC):', 'one promise a story must keep, written so a test can check it, for example AC-004-2.'),
+      line('Mutation score:', 'see "Planted bugs caught" above.'),
+      line('Finding:', 'a problem a check found.'),
+      line('Severity:', 'Blocker means it must be fixed before the story is done. Major means fix it now. Minor means fix it when convenient. Nit is small polish. Not rated means the report didn\'t say.'),
+      line('Status:', 'Open means not fixed yet. Fixed means a later round confirmed the fix. Accepted means left as it is because it doesn\'t block (noted for later).')));
+}
+
+function qualityTiles(s) {
+  const stories = new Set([...s.reports.map(r => `${r.slug} ${r.story}`)]).size;
+  const t = s.summary, blocking = t.openBlocking;
+  const tl = tile('Open findings', String(t.open), `Problems found and not fixed yet${blocking ? `; ${blocksText(blocking)}` : ''}`, 'Fixed and accepted ones are in the list below.');
+  tl.classList.add(blocking ? 'edge-bad' : t.open ? 'edge-warn' : 'edge-ok');
+  return el('div', { class: 'tiles five' },
+    tile('Stories checked', String(stories), `${plural(t.storiesAudited, 'test audit', 'test audits')}, ${plural(t.storiesReviewed, 'code review', 'code reviews')}`, `${plural(t.rounds, 'round', 'rounds')} of checks in all.`),
+    tile('Stories through quality first time', formatPercent(t.firstPass.rate),
+      t.firstPass.stories ? `${t.firstPass.passed} of ${plural(t.firstPass.stories, 'story', 'stories')}` : 'no story has both checks yet',
+      'Stories that passed audit and review in their first round. Higher is better.'),
+    tile('Promises checked', String(t.acs.checked), `Acceptance criteria tested; ${t.acs.failed ? `${t.acs.failed} did not pass` : 'none failed'}`, 'From each story\'s latest test audit.'),
+    tile('Planted bugs caught', pct(t.mutation.median), 'Median mutation score',
+      'Share of small bugs planted on purpose that the tests caught. 80% or more is good.'),
+    tl);
+}
+
+function byTypeSection(s, onPick) {
+  const rows = Object.entries(s.summary.byCategory).map(([name, c]) => ({ name, ...c }))
+    .sort((a, b) => b.open - a.open || b.total - a.total || FINDING_CATEGORIES.findIndex(x => x.name === a.name) - FINDING_CATEGORIES.findIndex(x => x.name === b.name));
+  const largest = Math.max(1, ...rows.map(r => r.total));
+  const legend = el('p', { class: 'legend small muted' }, ['blocker', 'major', 'minor', 'nit'].flatMap((k, i) => [i ? ' · ' : '',
+    el('span', { class: `swatch s-${k}`, 'aria-hidden': 'true' }), ' ', el('span', {}, SEV_LABEL[k])]));
+  const buttons = rows.map(r => {
+    const blocks = s.findings.some(f => f.category === r.name && f.status === 'open' && f.blocking);
+    const split = ['blocker', 'major', 'minor', 'nit', 'unrated'].filter(k => r[k]).map(k => `${r[k]} ${k === 'unrated' ? 'not rated' : k}`).join(' · ');
+    const b = el('button', { type: 'button', class: 'typerow', 'aria-pressed': String(state.qlType === r.name), onclick: () => onPick(r.name) },
+      el('span', { class: 'spread' }, el('b', {}, r.name), el('span', { class: 'nums' }, `${r.total} · `, el('span', { class: r.open ? (blocks ? 'bad' : 'warntext') : '' }, `${r.open} open`))),
+      el('span', { class: 'stack-bar', 'aria-hidden': 'true', style: `width:max(6%,calc(${r.total} / ${largest} * 100%))` },
+        ['blocker', 'major', 'minor', 'nit', 'unrated'].filter(k => r[k]).map(k => el('span', { class: `s-${k}`, style: `flex-grow:${r[k]}` }))),
+      el('span', { class: 'muted small' }, FINDING_CATEGORIES.find(c => c.name === r.name)?.about || '', ' ', split ? `${split}.` : ''));
+    b.dataset.type = r.name;
+    return b;
+  });
+  return { node: el('section', { class: 'section', id: 'ql-types' }, el('h2', {}, 'Findings by type'), legend,
+    buttons.length ? el('div', { class: 'typerows' }, buttons) : el('p', { class: 'muted' }, 'No findings yet.')), buttons };
+}
+
+function notThroughSection(s) {
+  const items = s.summary.notThrough;
+  if (!items.length) return null;
+  return el('section', { class: 'section' }, el('h2', {}, 'Not through quality yet'),
+    items.map(x => {
+      const r = s.reports.find(y => y.product === x.product && y.story === x.story && y.kind === x.kind);
+      return el('div', { class: 'item late' },
+        el('div', { class: 'what' }, `${x.product} · ${x.story} — ${KIND_WORD[x.kind]} asked for changes in round ${x.rounds} (${plural(x.open, 'open finding', 'open findings')})`),
+        r ? el('a', { href: ghBlob(r.branch, r.path), target: '_blank', rel: 'noopener' }, x.kind === 'audit' ? 'Read the audit' : 'Read the review') : null);
+    }));
+}
+
+function testsDoneSection(s, products) {
+  return el('section', { class: 'section' }, el('h2', {}, 'Tests done'),
+    products.map(p => {
+      if (p.error) return el('div', {}, el('h3', {}, p.name), el('p', { class: 'muted' }, 'Could not be read.'));
+      const stories = [...new Set(p.reports.map(r => r.story))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      if (!stories.length) return el('div', { class: 'stack', style: 'gap:6px' }, el('h3', {}, p.name), el('p', { class: 'muted' }, 'No tests audited yet'));
+      const rows = stories.map(story => {
+        const audit = p.reports.find(r => r.story === story && r.kind === 'audit'), review = p.reports.find(r => r.story === story && r.kind === 'review');
+        const acs = audit?.acs?.length ? audit.acs : review?.acs || [];
+        const check = r => el('td', {}, verdictPill(r), r ? el('span', { class: 'muted' }, ` round ${r.rounds}`) : null);
+        const link = (r, word, label) => (r ? el('a', { href: ghBlob(r.branch, r.path), target: '_blank', rel: 'noopener', 'aria-label': `${label} of ${story} on GitHub` }, word) : null);
+        return el('tr', {}, el('th', { scope: 'row' }, story), check(audit), check(review),
+          el('td', {}, acs.length ? `${acs.filter(a => a.verdict === 'PASS').length} of ${acs.length} passed` : '—'),
+          el('td', {}, pct(audit?.mutation ?? null)),
+          el('td', {}, el('span', { class: 'row', style: 'gap:4px 12px' }, link(audit, 'Audit', 'Test audit'), link(review, 'Review', 'Code review'))));
+      });
+      return el('div', { class: 'stack', style: 'gap:8px' }, el('h3', {}, `${p.name} — ${plural(stories.length, 'story', 'stories')}`),
+        table(['Story', 'Test audit', 'Code review', 'Promises (ACs)', 'Planted bugs caught', 'Reports'], rows));
+    }));
+}
+
+const QL_PAGE = 30;
+function findingsSection(s, onType) {
+  const counts = name => s.findings.filter(f => f.category === name).length;
+  const type = el('select', { id: 'ql-type' }, el('option', { value: '' }, 'All types'),
+    FINDING_CATEGORIES.filter(c => counts(c.name)).map(c => el('option', { value: c.name }, `${c.name} (${counts(c.name)})`)));
+  const sev = el('select', { id: 'ql-sev' }, [['', 'All'], ...Object.entries(SEV_LABEL)].map(([v, t]) => el('option', { value: v }, t)));
+  const chips = el('div', { class: 'chips', role: 'group', 'aria-label': 'Status' });
+  const status = el('p', { class: 'muted small', role: 'status' });
+  const only = el('p', { class: 'small' });
+  const list = el('div', { class: 'flist' });
+  let limit = QL_PAGE;
+  const draw = () => {
+    type.value = state.qlType || ''; sev.value = state.qlSev || '';
+    chips.replaceChildren(...[['', 'All'], ['open', 'Open'], ['fixed', 'Fixed'], ['accepted', 'Accepted']].map(([v, t]) =>
+      el('button', { type: 'button', 'aria-pressed': String((state.qlStatus || '') === v), onclick: () => { state.qlStatus = v; limit = QL_PAGE; draw(); } }, t)));
+    const shown = s.findings.filter(f => (!state.qlType || f.category === state.qlType) && (!state.qlSev || f.severity === state.qlSev) && (!state.qlStatus || f.status === state.qlStatus));
+    status.textContent = `Showing ${shown.length} of ${plural(s.findings.length, 'finding', 'findings')}`;
+    only.replaceChildren(...(state.qlType ? [`Only ${state.qlType} · `, el('button', { type: 'button', class: 'linkish', onclick: () => onType('') }, 'Show all')] : []));
+    only.hidden = !state.qlType;
+    list.replaceChildren(...(shown.length ? [
+      ...shown.slice(0, limit).map(f => el('div', { class: `fcard card${f.status === 'open' && f.blocking ? ' blocks' : ''}` },
+        el('p', { class: 'row', style: 'gap:6px' }, sevPill(f), statusPill(f), el('span', { class: 'muted small' }, f.category)),
+        el('p', { class: 'ftitle' }, f.title || f.id),
+        el('p', { class: 'muted small fmeta' }, [f.product, f.story, `${KIND_WORD[f.kind]}, round ${f.round}`, f.id, f.owner ? `fix by: ${ownersText(f.owner)}` : null].filter(Boolean).join(' · '),
+          f.file ? [' · ', el('code', {}, f.file)] : null),
+        el('p', {}, el('a', { href: ghBlob(f.branch, f.path), target: '_blank', rel: 'noopener' }, 'Read the report')))),
+      shown.length > limit ? el('button', { type: 'button', class: 'ghost small', onclick: () => { limit += QL_PAGE; draw(); } }, `Show ${Math.min(QL_PAGE, shown.length - limit)} more`) : null
+    ].filter(Boolean) : [el('div', { class: 'card notice' }, el('p', {}, 'No findings match these filters.'),
+      el('div', { class: 'row' }, el('button', { type: 'button', class: 'ghost small', onclick: () => { state.qlSev = ''; state.qlStatus = ''; onType(''); } }, 'Clear filters')))]));
+  };
+  type.addEventListener('change', () => onType(type.value));
+  sev.addEventListener('change', () => { state.qlSev = sev.value; limit = QL_PAGE; draw(); });
+  draw();
+  return { node: el('section', { class: 'section', id: 'ql-findings' }, el('h2', {}, 'All findings'),
+    el('div', { class: 'row filters' }, labelled('Type', type), labelled('Severity', sev), chips), only, status, list), draw };
+}
+
+// The findings of the reports, newest first: open ones, then the rest by round.
+function qualityOf(v, product) {
+  const products = v.products.filter(p => !product || p.slug === product);
+  const reports = products.flatMap(p => p.reports);
+  const findings = reports.flatMap(r => r.findings.map(f => ({ ...f, product: r.product, slug: r.slug, story: r.story, kind: r.kind, branch: r.branch, path: r.path })))
+    .sort((a, b) => (a.status !== 'open') - (b.status !== 'open') || b.round - a.round || a.product.localeCompare(b.product) || a.story.localeCompare(b.story, undefined, { numeric: true }) || a.id.localeCompare(b.id, undefined, { numeric: true }));
+  return { products, reports, findings, summary: qualitySummary(reports, { agents: orgAgents() }) };
+}
+
+function viewQuality() {
+  const d = state.data; if (!d) return needsSetup();
+  const select = el('select', { id: 'ql-product' }, el('option', { value: '' }, 'All products'),
+    d.products.map(p => el('option', { value: p.slug, selected: state.qlProduct === p.slug }, p.name)));
+  const body = el('div', { 'aria-busy': 'true' }, el('p', { class: 'muted pad', role: 'status' }, 'Reading test audits and reviews…'));
+  const draw = v => {
+    body.removeAttribute('aria-busy');
+    const s = qualityOf(v, state.qlProduct);
+    const unreadable = s.products.filter(p => p.error);
+    if (!s.reports.length && !unreadable.length) {
+      body.replaceChildren(el('p', { class: 'muted pad' }, 'No tests audited yet. Results appear here after the first story is built.'));
+      return;
+    }
+    let findings;
+    const types = byTypeSection(s, name => {
+      state.qlType = state.qlType === name ? '' : name;
+      for (const b of types.buttons) b.setAttribute('aria-pressed', String(b.dataset.type === state.qlType));
+      findings.draw();
+      if (state.qlType) findings.node.scrollIntoView({ block: 'start' });
+    });
+    findings = findingsSection(s, name => {
+      state.qlType = name;
+      for (const b of types.buttons) b.setAttribute('aria-pressed', String(b.dataset.type === state.qlType));
+      findings.draw();
+    });
+    body.replaceChildren(...[
+      ...unreadable.map(p => el('div', { class: 'item late', style: 'margin-top:16px' }, el('div', { class: 'what' }, `${p.name}: its test reports could not be read. Press Refresh.`))),
+      qualityTiles(s), guide(), types.node, notThroughSection(s), testsDoneSection(s, s.products), findings.node].filter(Boolean));
+  };
+  const show = () => loadQuality().then(draw, e => { body.removeAttribute('aria-busy'); body.replaceChildren(el('p', { class: 'muted' }, `Could not read the test results: ${errText(e)}`)); });
+  select.addEventListener('change', () => { state.qlProduct = select.value; state.qlType = ''; show(); });
+  show();
+  return el('div', {},
+    el('h1', {}, 'Quality'),
+    el('p', { class: 'muted lead' }, 'What the independent checks found before work was called done. Every story\'s tests are audited and its code is reviewed.'),
+    el('div', { class: 'row filters' }, labelled('Product', select)),
+    body);
+}
+
+// The Overview's small Quality card: filled in the background once the reports are read.
+function qualityCard() {
+  const lines = el('div', { class: 'stack', style: 'gap:6px' }, el('p', { class: 'muted small' }, 'Reading test results…'));
+  const card = el('div', { class: 'card perf quality' },
+    el('div', { class: 'spread' }, el('h2', {}, 'Quality'), el('a', { href: '#quality' }, 'See tests and findings')), lines);
+  setTimeout(() => loadQuality().then(v => {
+    const s = qualityOf(v, '');
+    if (!s.reports.length) { lines.replaceChildren(el('p', { class: 'muted small' }, 'No tests audited yet')); return; }
+    const t = s.summary;
+    card.classList.toggle('blocks', t.openBlocking > 0);
+    lines.replaceChildren(
+      el('p', {}, el('b', { class: 'big' }, String(t.open)), ` ${t.open === 1 ? 'open finding' : 'open findings'}${t.openBlocking ? ` · ${blocksText(t.openBlocking)}` : ''}`),
+      el('p', {}, el('b', { class: 'big' }, formatPercent(t.firstPass.rate)), ' passed first time'));
+  }, () => lines.replaceChildren(el('p', { class: 'muted small' }, 'Could not read the test results. Open Quality to try again.'))), 0);
+  return card;
 }
 
 // ---------- Settings ----------
@@ -1936,27 +2370,52 @@ async function saveWorkflows(button) {
 }
 
 // ---------- routing ----------
+const MORE_TABS = ['quality', 'kpis', 'organisation', 'workflows', 'settings'];
 async function route() {
   const hash = location.hash.slice(1) || 'overview';
-  const tab = hash.startsWith('thread-') ? 'team' : /^(product-|video-|doc\?|company-docs$|board$)/.test(hash) ? 'projects' : hash;
+  const tab = hash.startsWith('thread-') ? 'team' : /^(product-|video-|doc\?|company-docs$|board$)/.test(hash) ? 'projects' : hash.split('?')[0];
   for (const a of document.querySelectorAll('#tabs a')) {
-    if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    if ((a.dataset.tab || a.dataset.more) === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
+  // Below 900px Quality, KPIs, Organisation, Workflows and Settings sit behind More, which then shows as current.
+  if (MORE_TABS.includes(tab)) $('more').setAttribute('aria-current', 'page'); else $('more').removeAttribute('aria-current');
+  updateQuestionsTab();
   const view = $('view');
   if (!state.gh && tab !== 'settings') { view.replaceChildren(needsSetup()); return; }
   if (state.loading && tab !== 'settings') view.replaceChildren(el('p', { class: 'muted pad' }, 'Loading the company…'));
-  const views = { overview: viewOverview, organisation: viewOrganisation, workflows: viewWorkflows, projects: viewProjects, team: viewTeam, kpis: viewKpis, settings: viewSettings };
+  const views = { overview: viewOverview, organisation: viewOrganisation, workflows: viewWorkflows, projects: viewProjects, team: viewTeam, kpis: viewKpis, settings: viewSettings,
+    quality: viewQuality };
   const node = hash.startsWith('thread-') ? await viewThread(Number(hash.slice(7)))
     : hash.startsWith('product-') ? viewProduct(decodeURIComponent(hash.slice(8)))
     : hash.startsWith('video-') ? viewVideo(decodeURIComponent(hash.slice(6)))
     : hash.startsWith('doc?') ? viewDoc(new URLSearchParams(hash.slice(4)))
     : hash === 'company-docs' ? viewCompanyDocs()
     : hash === 'board' ? viewBoard()
+    : tab === 'questions' ? viewQuestions(new URLSearchParams(hash.split('?')[1] || ''))
     : (views[tab] || viewOverview)();
   view.replaceChildren(node);
 }
 
-window.addEventListener('hashchange', () => { route(); $('view').focus({ preventScroll: true }); window.scrollTo(0, 0); });
+// A new page: close the More menu, draw it, and start at its top.
+let routedHash = null;
+// Rewrite the address without drawing again, and remember it as drawn: typing the old address again then still draws it.
+function replaceHash(hash) { history.replaceState(null, '', hash); routedHash = location.hash; }
+function go() {
+  routedHash = location.hash;
+  try { if ($('more-menu').matches(':popover-open')) $('more-menu').hidePopover(); } catch { /* no popover support */ }
+  route(); $('view').focus({ preventScroll: true }); window.scrollTo(0, 0);
+}
+window.addEventListener('hashchange', () => { if (location.hash !== routedHash) go(); });
+// A link within the app draws its page at once, not when the browser's hashchange event comes (a moment later).
+document.addEventListener('click', e => {
+  const a = e.target.closest?.('a[href^="#"]');
+  if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || a.target) return;
+  const href = a.getAttribute('href');
+  if (href.length < 2 || href === location.hash) return;
+  e.preventDefault();
+  location.hash = href;
+  go();
+});
 window.addEventListener('beforeunload', e => { if (state.orgDirty || state.wfDirty) { e.preventDefault(); e.returnValue = ''; } });
 $('refresh').addEventListener('click', () => refresh());
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
