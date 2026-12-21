@@ -222,3 +222,25 @@ test('QQ-R2-5: by owner counts agents only, and a finding with none is "unassign
     findings: [finding('m-1', 'developer (contract or unit case)'), finding('m-2', 'Test Engineer + Developer'), finding('m-3', ''), finding('m-4', 'release-manager')] };
   assert.deepEqual(qualitySummary([report], { agents: AGENTS }).byOwner, { developer: 2, 'test-engineer': 1, unassigned: 2 });
 });
+
+// ---------- QQ-R3-1 keywords joined by a hyphen ----------
+
+const categorise = qfn('categorise');
+const reviewType = text => categorise(text, { kind: 'review' });
+
+test('QQ-R3-1: a keyword joined to another word by a hyphen still counts: "login-CSRF" and "XSS-safe" are Security', () => {
+  assert.equal(reviewType('With these defaults any link would sign the browser in. That is a login-CSRF path once accounts exist.'), 'Security');
+  assert.equal(reviewType('The preview is XSS-safe only by luck: the title is not escaped.'), 'Security');
+});
+
+test('QQ-R3-1: "session fixation", with a space or a hyphen, is Security', () => {
+  assert.equal(reviewType('A forwarded share link allows session fixation.'), 'Security');
+  assert.equal(reviewType('A forwarded share link is a session-fixation path.'), 'Security');
+  assert.equal(reviewType('That is a login-CSRF / session-fixation path once auth exists, where a visitor could add tasks to someone else\'s list.'), 'Security');
+});
+
+test('QQ-R3-1: whole words still hold: "copyright", "nullable" and "assertive" do not match copy, null or assert', () => {
+  assert.notEqual(reviewType('The copyright line in the footer is a year out.'), 'UX & accessibility');
+  assert.notEqual(reviewType('The due date field is nullable in the schema.'), 'Correctness');
+  assert.notEqual(reviewType('The empty-state message has an assertive tone.'), 'Weak or missing tests');
+});
