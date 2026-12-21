@@ -213,7 +213,8 @@ test('QL-1-5: stories checked, rounds, stories through quality first time, ACs a
 });
 
 test('QL-1-5: findings by type and severity, by status, by owner and by product', () => {
-  const s = qualitySummary(reports());
+  // QQ-R2-5: owners are the agents org.json names.
+  const s = qualitySummary(reports(), { agents: [{ id: 'developer', title: 'Developer' }, { id: 'test-engineer', title: 'Test Engineer' }, { id: 'architect', title: 'Architect' }] });
   const row = name => ({ total: 0, open: 0, blocker: 0, major: 0, minor: 0, nit: 0, unrated: 0, ...(s.byCategory[name] || {}) });
   assert.deepEqual(row('Weak or missing tests'), { total: 4, open: 0, blocker: 1, major: 2, minor: 0, nit: 1, unrated: 0 });
   assert.deepEqual(row('Correctness'), { total: 3, open: 1, blocker: 1, major: 0, minor: 2, nit: 0, unrated: 0 });

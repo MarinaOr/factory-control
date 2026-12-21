@@ -703,6 +703,26 @@ await step('QS-3-3 / TH-2-15 / TH-2-19: filter by product (kept in the hash) and
   await search.fill('');
 });
 
+await step('QQ-R2-6: after the filter rewrites the hash, typing the old hash again still draws its page', async () => {
+  const product = page.getByLabel('Product', { exact: true });
+  await page.goto(URL0 + '#questions?product=budget-buddy');
+  await showingIs(page, 'Showing 1 of 5');
+  await product.selectOption({ label: 'All products' }); // history.replaceState → #questions
+  await hashIs(page, '#questions');
+  await showingIs(page, 'Showing 5 of 5');
+  await page.evaluate(() => { location.hash = '#questions?product=budget-buddy'; }); // as if typed in the address bar
+  await showingIs(page, 'Showing 1 of 5');
+  assert.match(await product.evaluate(sel => sel.options[sel.selectedIndex].text), /^Budget Buddy\b/);
+  // The same after "Clear".
+  await page.locator('main').getByText('Clear', { exact: true }).click();
+  await hashIs(page, '#questions');
+  await showingIs(page, 'Showing 5 of 5');
+  await page.evaluate(() => { location.hash = '#questions?product=budget-buddy'; });
+  await showingIs(page, 'Showing 1 of 5');
+  await page.goto(URL0 + '#questions');
+  await showingIs(page, 'Showing 5 of 5');
+});
+
 await step('QS-3-4 / TH-2-18: the answer dialog offers the options as quick picks, and checks the answer inline', async () => {
   await page.goto(URL0 + '#questions');
   const before = issues.length;
@@ -1763,6 +1783,45 @@ await step('MODE-5-3: mode names without Latin letters get valid, unique ids', a
 });
 
 // ---------- Navigation (TH-2-11..2-14) ----------
+await step('QQ-R2-4: a question the team went ahead on by assumption is open, marked "Assumed — please confirm"', async () => {
+  // Recipe Planner gets one blocking question and one the team answered by assumption (a real shape: the default was shown
+  // to the CEO and not objected to). By now nothing else is open (Q-001's answer is sent; #3 has the CEO's reply).
+  const RP = 'apps/recipe-planner/docs/open-questions.md', old = textAt('app/recipe-planner', RP);
+  branchFrom('app/recipe-planner', 'app/recipe-planner', { [RP]: old.trimEnd() +
+    '\n\n## Q-004 [blocking] Which shops do we compare prices with?\n- Asked by: Product Owner · Stage: discover\n- Options: (a) the two big chains (b) every shop nearby\n- Answer: _pending_\n' +
+    '\n## Q-005 Should a week start on Monday?\n- Asked by: UX Designer · Stage: discover\n- Options: (a) Monday (recommended) (b) Sunday\n' +
+    '- Answer: **ASSUMPTION** (a): Monday, the usual default; shown to the CEO on 2026-12-16 and not objected to.\n' }, 'recipe planner questions');
+  const p2 = await newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await p2.goto(URL0);
+    await p2.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+    await p2.goto(URL0 + '#overview'); await p2.reload();
+    await waitingList(p2).filter({ hasText: /^Recipe Planner: 2 questions for you \(1 blocks the work\)/ }).waitFor({ timeout: 15000 }); // it counts
+    await p2.locator('#tabs').getByRole('link', { name: /^Questions, 2 open, 1 blocks? the work$/ }).waitFor();
+    await p2.goto(URL0 + '#questions?product=recipe-planner');
+    await qGroup(p2, OPEN).waitFor();
+    assert.equal(await qCount(p2, OPEN), 2, 'the assumed question is open');
+    const open = qGroup(p2, OPEN), text = await open.innerText();
+    assert.ok(text.indexOf('Q-004') >= 0 && text.indexOf('Q-004') < text.indexOf('Q-005'), `after the blocking one:\n${text}`);
+    await open.getByText('Assumed — please confirm', { exact: true }).waitFor();
+    assert.equal(await open.getByText('Assumed — please confirm', { exact: true }).count(), 1, 'only the assumed question has the pill');
+    assert.ok(text.includes('Monday, the usual default'), `the team's assumed answer is shown:\n${text}`);
+    assert.ok(!(await qGroup(p2, DONE).innerText()).includes('Should a week start on Monday?'), 'it is not in Answered');
+    assert.equal(await open.getByRole('button', { name: /^Answer(…|\.\.\.)$/ }).count(), 1, 'Answer… for Q-004 only');
+    const confirm = open.getByRole('button', { name: /^Confirm or change(…|\.\.\.)$/ });
+    assert.equal(await confirm.count(), 1);
+    await confirm.click();
+    const dialog = p2.getByRole('dialog');
+    await dialog.getByRole('heading', { name: 'Answer Q-005', level: 2 }).waitFor();
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await p2.screenshot({ path: join(SHOTS, 'questions-assumed.png'), fullPage: true });
+  } finally {
+    await p2.context().close();
+    branchFrom('app/recipe-planner', 'app/recipe-planner', { [RP]: old }, 'recipe planner questions back');
+  }
+});
+
 await step('TH-2-13: from 900px all nine sections show in one row, with no More', async () => {
   const wide = await newPage({ viewport: { width: 900, height: 800 } });
   try {

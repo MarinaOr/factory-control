@@ -158,3 +158,57 @@ Splitting 10.00 between three people loses a cent; this is not a security issue.
 **R-2 — nit — Category: Maintainability — owner: developer** — src/split.ts:60
 Two helpers do the same rounding.
 `;
+
+// QQ-R2-1 / QQ-R2-5: Tidy Tasks STORY-003, a code review whose round-1 findings are a numbered list with the severity
+// first in the bold part (a real shape), fixed in round 2 by a status table whose first cell is "<n> <title>". Round 2
+// ends with a closing line that names "security", which must not leak into the last finding.
+export const TT_REVIEW_3 = `# Review STORY-003 — Verdict: CHANGES
+
+Scope: \`git diff 1a2b3c4..5d6e7f8 -- apps/tidy-tasks\`. Gates reported green; not re-run here.
+
+## Checks run
+1. **Unit tests:** 48 pass.
+2. **Lint:** clean.
+
+## Findings
+
+### Blocker
+None.
+
+### Major
+None.
+
+### Minor
+1. **minor — \`src/share/link.ts:18-22\`, share links sign the visitor in.** A share link carries the sender's session,
+   so anyone who opens a forwarded link acts as the sender. That is a security hole (login forgery) once accounts exist.
+   Fix: send a one-time invite code instead, at the latest in STORY-006.
+2. **minor — \`docs/architecture.md:40\`, the invites table is not in the data model.** Later stories will miss it.
+   - ASSUMPTION: invites expire after 7 days.
+   - Fix (architect): add the table to the data model.
+
+### Nit
+3. **nit — \`src/ui/empty-list.tsx:12\`, the empty list gives no hint.** A new user sees a blank page. Consider one
+   short line that says how to add a task.
+4. **nit — \`.github/workflows/ci.yml\`, the browser is downloaded on every run.** Consider caching it.
+
+---
+
+# Round 2 — Verdict: APPROVE
+
+Scope: \`git diff 5d6e7f8..9a8b7c6 -- apps/tidy-tasks\`.
+
+## Round-1 findings
+| # | Status | Notes |
+|---|---|---|
+| 1 share links | **Fixed** | Invite codes replace the session in the link. |
+| 2 invites table | **Fixed (docs)** | architecture.md lists it. |
+| 3 empty-list hint | Open (nit, optional) | Not addressed. Fine to leave. |
+
+## New findings (round 2)
+
+### Nit
+- **R2-1 nit — \`src/ui/empty-list.tsx:14\`, the hint has too little contrast.** Grey on grey is 3.1:1. Suggested
+  fix: use the mute colour.
+
+No security, architecture or correctness regressions found. The new code adds no dependencies or secrets.
+`;
