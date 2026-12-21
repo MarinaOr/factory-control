@@ -17,9 +17,11 @@ export const FINDING_CATEGORIES = [
 ];
 export const SEVERITIES = ['blocker', 'major', 'minor', 'nit', 'unrated'];
 
-// Keyword rules for review findings, in order; the first that matches wins. Whole words only, an optional plural "s".
+// Keyword rules for review findings, in order; the first that matches wins. Whole words only, an optional plural "s";
+// a word joined to another by a hyphen still counts ("login-CSRF", "XSS-safe"), and a space in a keyword also
+// matches a hyphen ("session-fixation").
 const RULES = [
-  ['Security', ['security', 'xss', 'injection', 'secret', 'token leak', 'csrf', 'ssrf', 'owasp', 'authentication', 'access control']],
+  ['Security', ['security', 'xss', 'injection', 'secret', 'token leak', 'csrf', 'ssrf', 'owasp', 'authentication', 'access control', 'session fixation']],
   ['Compliance & privacy', ['gdpr', 'privacy', 'consent', 'compliance', 'regulation', 'legal', /c-\d\d/, 'personal data']],
   ['Weak or missing tests', ['mutant', 'mutation', 'cannot fail', "can't fail", 'fake test', 'tamper', 'property test', 'no test', 'untested', 'assert', 'coverage']],
   ['Correctness', ['crash', 'wrong', 'off-by-one', 'null', 'race', 'bypass', 'fails open', 'fail-open', 'error path', 'incorrect', 'bug']],
@@ -27,7 +29,7 @@ const RULES = [
   ['Architecture & design', ['adr', 'architecture', 'design gap', 'module', 'boundary', 'coupling', 'architect']],
   ['Documentation', ['docs drift', 'documentation', 'readme', 'architecture.md says', 'out of date']],
   ['Maintainability', ['duplication', 'naming', 'dead code', 'readability', 'refactor', 'complexity']]
-].map(([name, words]) => [name, words.map(w => new RegExp(`(?<![\\w-])${typeof w === 'string' ? w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+') : w.source}s?(?![\\w-])`, 'i'))]);
+].map(([name, words]) => [name, words.map(w => new RegExp(`(?<!\\w)${typeof w === 'string' ? w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '[\\s-]+') : w.source}s?(?!\\w)`, 'i'))]);
 
 const categoryNamed = name => FINDING_CATEGORIES.find(c => c.name.toLowerCase() === String(name || '').trim().toLowerCase())?.name;
 // The agent ids in an owner text such as "test-engineer (contract case), developer (unit case)", in order, without
