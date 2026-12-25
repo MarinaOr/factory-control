@@ -162,6 +162,8 @@ const metricsReads = { served: 0 };
 // ACC-2-2: blobs created through the API (binary ones kept as bytes), and every git write in order: ['blob', encoding, sha],
 // ['tree', paths], ['commit', message]. ACC-2-3: race.left ref updates of main are beaten by someone else's commit (race.move).
 const binBlobs = new Map(), gitLog = [], race = { left: 0, move: null };
+// ACC-R2-5: lose.left ref updates of main are applied, but their answer is lost (the request times out).
+const lose = { left: 0 };
 // MODEL-2-1: reads of the agent files on main (.claude/agents/<id>.md), as blobs or through the contents API.
 const agentReads = { blobs: 0, contents: 0 };
 
@@ -288,6 +290,7 @@ async function newPage(opts) {
     const blob = /\/git\/blobs\/([0-9a-f]+)$/.exec(u.pathname)?.[1];
     if (blob && [...filesAt('main')].some(([p, s]) => s === blob && p.startsWith('.claude/agents/'))) agentReads.blobs++;
     const [status, json, headers = {}] = api(req.method(), u.pathname, u.searchParams, req.postData() ? JSON.parse(req.postData()) : null);
+    if (lose.left > 0 && req.method() === 'PATCH' && u.pathname.endsWith('/git/refs/heads/main') && status === 200) { lose.left--; await route.abort('timedout'); return; }
     await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(json),
       headers: { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'ETag, Link, X-GitHub-Request-Id', ...headers } });
   });
@@ -2247,6 +2250,122 @@ await step('ACC-4-2: no figures are kept in localStorage or the offline cache', 
     for (const s of ['138.00', '598.90', 'Anthropic', 'L-0004', 'ledger', 'Backup tool']) assert.ok(!stored.includes(s), `localStorage holds no "${s}"`);
     const cached = await p.evaluate(async () => { const out = []; for (const k of await caches.keys()) for (const r of await (await caches.open(k)).keys()) out.push(r.url); return out; });
     assert.deepEqual(cached.filter(u => !u.startsWith(location.origin)), [], 'only the app\'s own files are cached');
+  } finally { await p.context().close(); }
+});
+
+// ---------- ACC-R2: the review's findings R-4, R-5, R-6 and R-7 (round 2) ----------
+// The ledger is reset to the fixtures first: L-0002..L-0004 are Anthropic's three unconfirmed 138.00 DKK payments.
+const bodyText = pg => pg.evaluate(() => document.body.innerText.replace(/\s+/g, ' '));
+// A message in an alert or the toast (not the "Trying again…" status line).
+const alertSays = (pg, re, ms = 15000) => pg.waitForFunction(([src, flags]) => [...document.querySelectorAll('[role=alert], #toast')]
+  .some(x => x.checkVisibility() && new RegExp(src, flags).test(x.innerText.replace(/\s+/g, ' '))), [re.source, re.flags], { timeout: ms });
+const saysSoon = (pg, re, ms = 15000) => pg.waitForFunction(([src, flags]) => new RegExp(src, flags).test(document.body.innerText.replace(/\s+/g, ' ')), [re.source, re.flags], { timeout: ms });
+const agentChanges = (id, changes) => setFinance({ 'ledger.csv': F.ledgerText(F.ROWS.map(r => (r.id === id ? { ...r, ...changes } : r))) }, `finance-controller updates ${id}`);
+const lineOf = id => ledgerNow().split('\n').find(l => l.startsWith(`${id},`));
+
+await step('ACC-R2-4: when the entry changed before the retry, "Confirm entry" writes nothing and says which entry changed', async () => {
+  setFinance(FULL, 'finance: reset for ACC-R2-4');
+  const p = await accPage('#accounting');
+  try {
+    await entryRow(p, 'Claude Pro, December').getByRole('button', { name: /^Confirm(…|\.\.\.)$/ }).click();
+    const dlg = p.getByRole('dialog').filter({ has: p.getByRole('heading', { name: 'Confirm L-0004' }) });
+    await dlg.waitFor();
+    // While the app saves, the finance agent corrects the amount of L-0004 (still unconfirmed).
+    race.left = 1; race.move = () => agentChanges('L-0004', { amount_dkk: '141.00', note: 'statement 2026-12-19' });
+    const commits0 = commitsSoFar();
+    await dlg.getByRole('button', { name: 'Confirm entry' }).click();
+    await until(() => race.left === 0, 'the first ref update');
+    await alertSays(p, /L-0004[^.]*changed|changed[^.]*L-0004/i);
+    await p.waitForTimeout(500);
+    assert.equal(commitsSoFar(), commits0, 'nothing of the app landed');
+    assert.equal(lineOf('L-0004'), F.ledgerLine({ ...F.ROWS[3], amount_dkk: '141.00', note: 'statement 2026-12-19' }), 'their row is kept as they wrote it');
+    assert.doesNotMatch(await bodyText(p), /L-0004 confirmed\./);
+  } finally { race.left = 0; await p.context().close(); }
+});
+
+await step('ACC-R2-4: "Confirm all as recorded" re-checks each entry after re-reading: a changed one is left alone and named', async () => {
+  setFinance(FULL, 'finance: reset for ACC-R2-4');
+  const p = await accPage('#accounting');
+  try {
+    await p.getByRole('button', { name: /^Confirm all 3\b/ }).click();
+    const dlg = p.getByRole('dialog').filter({ hasText: 'L-0004' });
+    await dlg.waitFor();
+    // While the app saves: the finance agent confirms L-0003 itself, and moves L-0002 to another date.
+    const theirs3 = { status: 'confirmed', amount_dkk: '139.10', note: 'bank statement 2026-12-19' };
+    race.left = 1; race.move = () => setFinance({ 'ledger.csv': F.ledgerText(F.ROWS.map(r => (r.id === 'L-0003' ? { ...r, ...theirs3 } : r.id === 'L-0002' ? { ...r, date: '2026-10-04' } : r))) },
+      'finance-controller confirms L-0003');
+    await dlg.getByRole('button', { name: /^Confirm all 3\b/ }).click();
+    await until(() => race.left === 0, 'the first ref update');
+    await alertSays(p, /(L-0002|L-0003)[^.]*(L-0002|L-0003)[^.]*changed|changed[^.]*(L-0002|L-0003)[^.]*(L-0002|L-0003)/i);
+    await p.waitForTimeout(500);
+    assert.equal(lineOf('L-0003'), F.ledgerLine({ ...F.ROWS[2], ...theirs3 }), 'L-0003 stays as the finance agent wrote it');
+    assert.equal(lineOf('L-0002'), F.ledgerLine({ ...F.ROWS[1], date: '2026-10-04' }), 'L-0002 is not confirmed: its date changed');
+    assert.doesNotMatch(await bodyText(p), /3 entries from Anthropic confirmed/);
+  } finally { race.left = 0; await p.context().close(); }
+});
+
+await step('ACC-R2-5: when the save landed but the answer was lost, saving again adds no second row, and the app says it was saved', async () => {
+  setFinance(FULL, 'finance: reset for ACC-R2-5');
+  const p = await accPage('#accounting');
+  try {
+    await tile(p, 'Money out').waitFor();
+    const commits0 = commitsSoFar();
+    await p.getByRole('button', { name: 'Add an entry' }).first().click();
+    const dlg = addDialog(p);
+    await fillEntry(dlg, { type: 'Software and apps', what: 'Notes app', who: 'Example Notes', amount: '25' });
+    lose.left = 1;
+    await dlg.getByRole('button', { name: 'Save entry' }).click();
+    await until(() => lose.left === 0, 'the ref update', 15000);
+    // The app either finds the row itself, or the CEO presses Save entry again.
+    await p.waitForFunction(() => /It was saved/.test(document.body.innerText)
+      || [...document.querySelectorAll('dialog[open] button')].some(b => b.textContent.trim() === 'Save entry' && !b.disabled), null, { timeout: 20000 });
+    assert.doesNotMatch(await bodyText(p), /Nothing was saved/, 'it is not certain that nothing was saved');
+    if (!/It was saved/.test(await bodyText(p))) {
+      await dlg.getByRole('button', { name: 'Save entry' }).click();
+      await saysSoon(p, /It was saved/);
+    }
+    await p.waitForTimeout(500);
+    const rows = ledgerNow().split('\n').filter(l => l.includes('Notes app'));
+    assert.equal(rows.length, 1, `one row, not two:\n${rows.join('\n')}`);
+    assert.match(rows[0], /^L-0009,2026-12-20,expense,software,Notes app,Example Notes,DK,25\.00,DKK,25\.00,0\.00,,none,,confirmed,ceo,$/);
+    assert.equal(commitsSoFar(), commits0 + 1, 'one save');
+    assert.doesNotMatch(await bodyText(p), /Nothing was saved/);
+  } finally { lose.left = 0; await p.context().close(); }
+});
+
+await step('ACC-R2-6: the VAT limit\'s "Sales" says that grants and other income are not counted', async () => {
+  setFinance(FULL, 'finance: reset for ACC-R2-6');
+  const p = await accPage('#accounting');
+  try {
+    const tax = await textOf(section(p, 'Tax and VAT'));
+    assert.match(tax, /Sales in the last 12 months: 500(\.00)? DKK of 50,000 DKK \(1%\)/);
+    assert.match(tax, /grants?\b.{0,120}other income|other income.{0,120}\bgrants?\b/i, `the note names grants and other income: ${tax}`);
+    assert.match(tax, /(not|n't) (counted|included|count)|leaves? out|left out|without|excluded?|only (counts )?sales/i, 'and says they are left out');
+  } finally { await p.context().close(); }
+});
+
+await step('ACC-R2-7: a HEIC or HEIF receipt offers a download link instead of a broken image', async () => {
+  const heic = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypheic\0\0\0\0mif1heic', 'latin1'), Buffer.alloc(64, 7)]);
+  const rows = [...F.ROWS,
+    { ...F.ROWS[4], id: 'L-0009', date: '2026-12-18', description: 'Hosting extra, phone photo', receipt: 'company/finance/receipts/2026/L-0009-hosting-extra.heic' },
+    { ...F.ROWS[4], id: 'L-0010', date: '2026-12-18', description: 'Hosting more, phone photo', receipt: 'company/finance/receipts/2026/L-0010-hosting-more.heif' }];
+  setFinance({ ...FULL, 'ledger.csv': F.ledgerText(rows), 'receipts/2026/L-0009-hosting-extra.heic': heic, 'receipts/2026/L-0010-hosting-more.heif': heic }, 'finance: HEIC receipts');
+  const p = await accPage('#accounting');
+  try {
+    for (const [id, what, ext] of [['L-0009', 'Hosting extra', 'heic'], ['L-0010', 'Hosting more', 'heif']]) {
+      await entryRow(p, what).getByText('View receipt').click();
+      const dlg = p.getByRole('dialog').filter({ hasText: id });
+      await dlg.waitFor({ timeout: 10000 });
+      const link = dlg.locator('a[download]');
+      await link.first().waitFor({ timeout: 5000 });
+      assert.match(await link.first().innerText(), /download/i, `${ext}: a download link`);
+      assert.match(await link.first().getAttribute('download'), new RegExp(`\\.${ext}$`), `${ext}: the file keeps its type`);
+      assert.match(await link.first().getAttribute('href'), /^blob:/, `${ext}: from the API, not a GitHub link`);
+      const broken = await dlg.locator('img').evaluateAll(imgs => imgs.filter(i => !i.complete || i.naturalWidth === 0).length);
+      assert.equal(broken, 0, `${ext}: no broken image`);
+      await p.keyboard.press('Escape');
+      await dlg.waitFor({ state: 'hidden' });
+    }
   } finally { await p.context().close(); }
 });
 

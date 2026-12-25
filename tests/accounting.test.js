@@ -288,12 +288,16 @@ test('ACC-1-5: unconfirmed entries are counted and summed', () => {
   assert.deepEqual(summarise(entries(), { from: '2025-01-01', to: '2025-12-31', today: F.TODAY }).unconfirmed, { count: 0, amount: 0 });
 });
 
-test('ACC-1-5 / UX note 5: recurring per month: the latest monthly payment of each cost in 45 days, yearly ÷ 12, and paid plans with no payment', () => {
+// Changed by review finding R-1 (see tests/acc-r2.test.js): "Each month" starts from the current plans; ledger payments
+// count only when no current plan covers them.
+test('ACC-1-5 / UX note 5 / ACC-R2-1: recurring per month: the current paid plans, then the latest monthly payment of each other cost in 45 days, yearly ÷ 12', () => {
   const s = summarise(entries(), { ...YEAR, plans: plans() });
   assert.equal(s.recurring.perMonth, F.EXPECT.recurring);
   const items = s.recurring.items;
   const fromPlans = items.filter(i => i.fromPlans);
-  assert.deepEqual(fromPlans.map(i => [i.supplier, i.perMonth]), [['Design App', 7500]], 'only the paid plan with no payment is added, marked as from your plans');
+  assert.deepEqual(fromPlans.map(i => [i.supplier, i.perMonth]).sort(), [['Anthropic', 13800], ['Design App', 7500], ['Example Hosting', 3730], ['GitHub', 2760], ['Nordic Domains', 1000]],
+    'every current paid plan, marked as from your plans; the ledger payments of those plans are not added again');
+  assert.equal(items.length, 5, 'no ledger payment outside a plan');
   assert.equal(items.filter(i => i.supplier === 'Anthropic').length, 1, 'Claude Pro counts once');
   assert.equal(items.find(i => i.supplier === 'Anthropic').perMonth, 13800);
   assert.equal(items.find(i => i.supplier === 'Nordic Domains').perMonth, 1000, 'a yearly cost ÷ 12');
