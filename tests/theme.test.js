@@ -234,9 +234,9 @@ test('TH-2-4: in the maskable icon the mark stays inside the central 80% safe zo
 
 // ---------- TH-1-3 / TH-1-4 / TH-2-10 release and network ----------
 
-test('TH-1-3: the service worker caches version v9, with every module in js/', () => {
+test('TH-1-3 / ACC-4-2: the service worker caches version v10 (v9 was the emerald look), with every module in js/', () => {
   const sw = read('sw.js');
-  assert.match(sw, /const CACHE = 'factory-control-v9';/);
+  assert.match(sw, /const CACHE = 'factory-control-v10';/);
   const shell = (/const SHELL = \[([\s\S]*?)\];/.exec(sw) || [])[1] || '';
   for (const f of readdirSync(new URL('../js/', import.meta.url)).filter(f => f.endsWith('.js'))) {
     assert.match(shell, new RegExp(`'(\\./)?js/${f.replace('.', '\\.')}'`), `js/${f} is in SHELL`);
@@ -272,19 +272,20 @@ const MENU_OPEN = /<div\b(?=[^>]*\bid="more-menu")(?=[^>]*\bpopover\b)[^>]*>/;
 const menu = () => inner(HTML, MENU_OPEN, 'div');
 const nav = () => { const n = inner(HTML, /<nav\b[^>]*\bid="tabs"[^>]*>/, 'nav'); const m = menu(); return m ? n.replace(m, '') : n; };
 
-test('TH-2-11: the sections are in the order the CEO needs them', () => {
+test('TH-2-11 / ACC-5-3: the sections are in the order the CEO needs them, Accounting after KPIs', () => {
   const order = [...nav().matchAll(/<a\b[^>]*data-tab="([a-z-]+)"/g)].map(m => m[1]);
-  assert.deepEqual(order, ['overview', 'questions', 'projects', 'team', 'quality', 'kpis', 'organisation', 'workflows', 'settings']);
+  assert.deepEqual(order, ['overview', 'questions', 'projects', 'team', 'quality', 'kpis', 'accounting', 'organisation', 'workflows', 'settings']);
+  assert.match(nav(), /<a\b[^>]*href="#accounting"/);
   assert.match(nav(), /<a\b[^>]*href="#questions"/);
   assert.match(nav(), /<a\b[^>]*href="#quality"/);
 });
 
-test('TH-2-12: a More button opens a popover menu with Quality, KPIs, Organisation, Workflows and Settings, each with its help line', () => {
+test('TH-2-12 / ACC-3-1: a More button opens a popover menu with Quality, KPIs, Accounting, Organisation, Workflows and Settings, each with its help line', () => {
   assert.match(HTML, /<button\b(?=[^>]*\bpopovertarget="more-menu")(?=[^>]*\baria-haspopup="true")[^>]*>[\s\S]*?More[\s\S]*?<\/button>/, 'the More button');
   assert.match(HTML, MENU_OPEN, 'the popover <div id="more-menu" popover>');
   const links = [...menu().matchAll(/<a\b[^>]*href="#([a-z]+)"[^>]*>([\s\S]*?)<\/a>/g)].map(m => [m[1], m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()]);
-  assert.deepEqual(links.map(l => l[0]), ['quality', 'kpis', 'organisation', 'workflows', 'settings']);
-  const help = { quality: 'Tests done and problems found', kpis: 'Speed, cost and savings', organisation: 'Departments and agents, on or off', workflows: 'Who does what, and when', settings: 'GitHub connection' };
+  assert.deepEqual(links.map(l => l[0]), ['quality', 'kpis', 'accounting', 'organisation', 'workflows', 'settings']);
+  const help = { quality: 'Tests done and problems found', kpis: 'Speed, cost and savings', accounting: 'Money in and out, tax', organisation: 'Departments and agents, on or off', workflows: 'Who does what, and when', settings: 'GitHub connection' };
   for (const [id, text] of links) assert.ok(text.includes(help[id]), `${id}: "${help[id]}" in "${text}"`);
 });
 
