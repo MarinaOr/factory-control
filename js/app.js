@@ -9,7 +9,7 @@ import {
 } from './model.js';
 import { parseReport, qualitySummary, ownerIds, FINDING_CATEGORIES } from './quality.js';
 import { parseLedger, parseSubscriptions, currentPlans, planChanges, parseTaxRules, summarise as summariseMoney, taxView, formatDkk, formatMoney, parseAmount,
-  validateEntry, addEntry, confirmEntries, confirmGroups, isRealDate, addDays, addMonths, monthText, rangeText, windowMonths, receiptType, TYPE_IDS } from './accounting.js';
+  validateEntry, addEntry, confirmEntries, confirmGroups, csvLine, isRealDate, addDays, addMonths, monthText, rangeText, windowMonths, receiptType, TYPE_IDS } from './accounting.js';
 import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from './modes.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
@@ -2001,11 +2001,28 @@ async function saveLedger(make, onRetry) {
     const file = (tree.tree || []).find(t => t.path === `${FIN}ledger.csv`);
     if (!file) throw new Error(NOT_SET_UP);
     const { files, message, result } = make(await gh.blob(file.sha));
+    if (!files) return result; // nothing to write: already saved
     try { await gh.commit('main', files, message, { parent: head }); return result; }
-    catch (e) { if (e.conflict && attempt === 1) { onRetry(); continue; } throw e; }
+    catch (e) {
+      if (e.conflict && attempt === 1) { onRetry(); continue; }
+      // R-5: the answer was lost. If main now points at our commit, it was saved.
+      if (e.uncertain && e.commitSha) {
+        try { if (await gh.headSha('main') === e.commitSha) return { ...result, recovered: true }; } catch { /* still not known */ }
+      }
+      throw e;
+    }
   }
 }
+// R-4: an error that says which entries changed since the CEO looked at them.
+function changedError(ids, rest) {
+  const e = new Error(`${andList(ids)} changed in the meantime (someone else updated ${ids.length === 1 ? 'it' : 'them'}), so ${rest}. Close this and press Refresh to see the accounts as they are now.`);
+  e.changed = true;
+  return e;
+}
 function saveError(e, what) {
+  const button = what === 'entry' ? 'Save entry' : 'Confirm entry';
+  if (e?.changed) return e.message;
+  if (e?.uncertain) return `GitHub didn't answer, so it isn't certain your ${what} was saved. Press ${button} again: the app checks the accounts first and never saves it twice.`;
   if (e?.conflict) return `Someone else changed the accounts at the same time, so your ${what} was not saved. Your form is kept: press ${what === 'entry' ? 'Save entry' : 'Confirm entry'} to try again.`;
   if (e instanceof TypeError || (typeof navigator !== 'undefined' && navigator.onLine === false)) return `Couldn't reach GitHub. Nothing was saved. Check your connection and press ${what === 'entry' ? 'Save entry' : 'Confirm entry'} again.`;
   if (e instanceof GitHubError && e.status === 403) return "GitHub refused: the token can't write. Check it in Settings.";
@@ -2049,7 +2066,7 @@ function receiptPicker(onChange) {
     const prepared = await prepareReceipt(f);
     const url = URL.createObjectURL(prepared.blob); urls.push(url);
     preview.replaceChildren(
-      /^image\//.test(prepared.type) && prepared.type !== 'image/heic' ? el('img', { src: url, alt: '', class: 'thumb' }) : el('span', { class: 'pill quiet' }, /pdf/.test(prepared.type) ? 'PDF' : 'File'),
+      /^image\//.test(prepared.type) && !/^image\/hei[cf]$/.test(prepared.type) ? el('img', { src: url, alt: '', class: 'thumb' }) : el('span', { class: 'pill quiet' }, /pdf/.test(prepared.type) ? 'PDF' : 'File'),
       el('span', { class: 'small' }, `${prepared.name} · ${sizeText(prepared.size)}${prepared.scaled ? ' (made smaller)' : ''}`),
       el('button', { type: 'button', class: 'linkish small', onclick: () => { preview.hidden = true; preview.replaceChildren(); onChange(null); } }, 'Remove'));
     preview.hidden = false;
@@ -2109,7 +2126,7 @@ async function addEntryDialog() {
   try { v = await loadAccounting(); } catch (e) { toast(errText(e), true); return; }
   if (v.notSetUp) { toast(NOT_SET_UP, true); return; }
   const now = today();
-  let kind = 'expense', recurring = 'none', receipt = null, tried = false;
+  let kind = 'expense', recurring = 'none', receipt = null, tried = false, lastTry = null, maybeSaved = null;
   const ctl = (tag, attrs, kids) => el(tag, attrs, kids);
   const date = ctl('input', { id: 'ae-date', type: 'date', max: now, value: now });
   const category = ctl('select', { id: 'ae-type' });
@@ -2193,16 +2210,20 @@ async function addEntryDialog() {
     try {
       const b64 = receipt ? await base64Of(receipt.blob) : null;
       const added = await saveLedger(text => {
+        // R-5: after a save whose answer was lost, the row may be there already: then it is not added again.
+        if (maybeSaved && `\n${text.replace(/\r\n/g, '\n')}`.includes(`\n${csvLine(maybeSaved.row)}\n`)) return { files: null, result: { ...maybeSaved, recovered: true } };
         const r = addEntry(text, row, { receipt: receipt && { name: receipt.name, type: receipt.type } });
+        lastTry = r;
         const files = { [`${FIN}ledger.csv`]: r.text };
         if (r.receiptPath) files[r.receiptPath] = { base64: b64 };
         return { files, message: r.message, result: r };
       }, () => { status.textContent = 'Someone else changed the accounts at the same moment. Trying again…'; });
       $('dialog').close();
-      toast(`Saved as ${added.id}: ${row.description}, ${row.amount_dkk} DKK.`);
+      toast(`${added.recovered ? 'It was saved' : 'Saved'} as ${added.id}: ${added.row.description}, ${added.row.amount_dkk} DKK.`);
       state.accNew = added.id; dropAccounting();
       if ((location.hash.slice(1) || '').startsWith('accounting')) route();
     } catch (e) {
+      if (e?.uncertain && lastTry) maybeSaved = lastTry;
       alert.textContent = saveError(e, 'entry'); alert.hidden = false; status.textContent = '';
       body.disabled = false; save.disabled = navigator.onLine === false; save.textContent = 'Save entry';
       alert.scrollIntoView?.({ block: 'nearest' });
@@ -2213,7 +2234,7 @@ async function addEntryDialog() {
 // ACC-5-15: confirm an entry the finance agent recorded.
 function confirmDialog(v, e) {
   const now = today();
-  let receipt = null;
+  let receipt = null, uncertain = false;
   const date = el('input', { id: 'ce-date', type: 'date', max: now, value: e.date });
   const dkk = el('input', { id: 'ce-dkk', inputmode: 'decimal', value: plainCents(e.amount_dkk), autocomplete: 'off' });
   const vat = el('input', { id: 'ce-vat', inputmode: 'decimal', value: plainCents(e.vat_dkk), autocomplete: 'off' });
@@ -2265,7 +2286,11 @@ function confirmDialog(v, e) {
     try {
       const b64 = receipt ? await base64Of(receipt.blob) : null;
       await saveLedger(text => {
-        const r = confirmEntries(text, [change], { today: now });
+        const r = confirmEntries(text, [{ ...change, expect: { amount_dkk: plainCents(e.amount_dkk), date: e.date } }], { today: now });
+        if (r.skipped.length) {
+          if (uncertain && confirmedToday(v, text, e.id, now)) return { files: null, result: r }; // R-5: it landed last time
+          throw changedError(r.skipped, 'nothing was saved');
+        }
         const files = { [`${FIN}ledger.csv`]: r.text };
         if (r.receiptPaths[e.id]) files[r.receiptPaths[e.id]] = { base64: b64 };
         return { files, message: r.message, result: r };
@@ -2275,6 +2300,7 @@ function confirmDialog(v, e) {
       dropAccounting();
       if ((location.hash.slice(1) || '').startsWith('accounting')) route();
     } catch (err) {
+      if (err?.uncertain) uncertain = true;
       alert.textContent = saveError(err, 'confirmation').replace('press Confirmation', 'press Confirm entry'); alert.hidden = false; status.textContent = '';
       body.disabled = false; save.disabled = navigator.onLine === false; save.textContent = 'Confirm entry';
     }
@@ -2282,8 +2308,15 @@ function confirmDialog(v, e) {
 }
 
 // UX note 4: confirm all the same cost of one supplier, as recorded, after showing what changes.
+// After a save whose answer was lost: the entry is confirmed now, by the CEO today.
+function confirmedToday(v, text, id, now) {
+  const x = parseLedger(text, v.types).entries.find(e => e.id === id);
+  return Boolean(x && x.status === 'confirmed' && x.note.endsWith(`confirmed by the CEO ${now}`));
+}
+
 function confirmAllDialog(g) {
   const n = g.ids.length;
+  let uncertain = false;
   const status = el('p', { class: 'small', role: 'status' });
   const alert = el('div', { class: 'item blocks', role: 'alert', hidden: true });
   const go = el('button', { type: 'button' }, `Confirm all ${n} as recorded`);
@@ -2298,15 +2331,26 @@ function confirmAllDialog(g) {
   go.addEventListener('click', async () => {
     go.disabled = true; go.textContent = 'Saving…'; status.textContent = 'Saving to your Factory repository…'; alert.hidden = true;
     try {
-      await saveLedger(text => {
-        const r = confirmEntries(text, g.ids.map(id => ({ id })), { today: today() });
-        return { files: { [`${FIN}ledger.csv`]: r.text }, message: r.message, result: r };
+      const now = today();
+      const r = await saveLedger(text => {
+        // R-4: each entry is confirmed only if it is still unconfirmed, with the amount and date shown here.
+        const r = confirmEntries(text, g.entries.map(e => ({ id: e.id, expect: { amount_dkk: plainCents(e.amount_dkk), date: e.date } })), { today: now });
+        const already = uncertain ? r.skipped.filter(id => confirmedToday(g.v, text, id, now)) : []; // R-5: they landed last time
+        const result = { ...r, done: [...already, ...r.done].sort(), skipped: r.skipped.filter(id => !already.includes(id)) };
+        if (!r.done.length) {
+          if (!result.skipped.length) return { files: null, result };
+          throw changedError(result.skipped, 'nothing was confirmed');
+        }
+        return { files: { [`${FIN}ledger.csv`]: r.text }, message: r.message, result };
       }, () => { status.textContent = 'Someone else changed the accounts at the same moment. Trying again…'; });
       $('dialog').close();
-      toast(`${n} entries from ${g.supplier} confirmed.`);
+      if (r.skipped.length) {
+        toast(`${andList(r.done)} confirmed. ${andList(r.skipped)} changed in the meantime, so ${r.skipped.length === 1 ? 'it was' : 'they were'} left alone: press Refresh to see ${r.skipped.length === 1 ? 'it' : 'them'}.`, true);
+      } else toast(`${n} entries from ${g.supplier} confirmed.`);
       dropAccounting();
       if ((location.hash.slice(1) || '').startsWith('accounting')) route();
     } catch (e) {
+      if (e?.uncertain) uncertain = true;
       alert.textContent = e?.conflict ? 'Someone else changed the accounts at the same time, so nothing was confirmed. Press Confirm all to try again.' : saveError(e, 'confirmation');
       alert.hidden = false; status.textContent = ''; go.disabled = false; go.textContent = `Confirm all ${n} as recorded`;
     }
@@ -2324,7 +2368,15 @@ async function openReceipt(v, e, link) {
     const ext = (/\.([a-z0-9]+)$/i.exec(e.receipt) || [])[1]?.toLowerCase() || '';
     const type = receiptType(ext === 'jpeg' ? 'jpg' : ext);
     const url = URL.createObjectURL(new Blob([bytes], { type }));
-    if (type.startsWith('image/')) {
+    if (/^image\/hei[cf]$/.test(type)) {
+      // R-7: most browsers can't show HEIC or HEIF photos: offer the file to download instead of a broken image.
+      const name = e.receipt.split('/').pop();
+      openDialog(close => [el('h2', {}, `Receipt for ${e.id}`),
+        el('p', {}, `This photo is in the ${ext.toUpperCase()} format, which your browser may not be able to show. Download it to open it on your device.`),
+        el('p', {}, el('a', { href: url, download: name, class: 'dlbutton' }, `Download the receipt (${name})`)),
+        el('div', { class: 'row end' }, el('button', { type: 'button', onclick: close }, 'Close'))]);
+      $('dialog').addEventListener('close', () => URL.revokeObjectURL(url), { once: true });
+    } else if (type.startsWith('image/')) {
       openDialog(close => [el('h2', {}, `Receipt for ${e.id}`), el('img', { src: url, alt: `Receipt for ${e.id}`, class: 'receiptimg' }),
         el('div', { class: 'row end' }, el('button', { type: 'button', onclick: close }, 'Close'))]);
       $('dialog').addEventListener('close', () => URL.revokeObjectURL(url), { once: true });
@@ -2337,6 +2389,8 @@ async function openReceipt(v, e, link) {
   finally { link.textContent = label; link.disabled = false; }
 }
 
+const recurringSub = (plans, others) => [plans ? `${plans} ${plans === 1 ? 'plan' : 'plans'}` : '', others ? `${others} other repeating ${others === 1 ? 'cost' : 'costs'}` : '']
+  .filter(Boolean).join(' and ');
 function accTile(title, value, help, { edge = '', valueClass = '', sub = null, href = null, onclick = null } = {}) {
   const kids = [el('h3', {}, title), el('b', { class: `value ${valueClass}`.trim() }, value), sub ? el('p', { class: 'sub small' }, sub) : null, el('p', { class: 'muted small' }, help)];
   return href ? el('a', { class: `tile linktile ${edge}`.trim(), href, onclick }, kids) : el('div', { class: `tile ${edge}`.trim() }, kids);
@@ -2444,6 +2498,7 @@ function taxSection(v, now) {
     const label = `Sales in the last ${rules.vat.threshold_window}: ${formatDkk(t.vat.turnover, { tile: true })} of ${formatDkk(t.vat.threshold, { tile: true })} (${t.vat.percent}%)`;
     vatPart = el('div', { class: 'stack', style: 'gap:6px' },
       el('p', { id: 'vat-label' }, label),
+      el('p', { class: 'muted small' }, 'Only sales and subscriptions count towards the limit: grants and other income are not counted.'),
       el('div', { class: `meter lv-${t.vat.level}`, role: 'meter', 'aria-labelledby': 'vat-label', 'aria-valuemin': '0', 'aria-valuemax': String(Math.round(t.vat.threshold / 100)),
         'aria-valuenow': String(Math.round(t.vat.turnover / 100)), 'aria-valuetext': `${formatDkk(t.vat.turnover, { tile: true })} of ${formatDkk(t.vat.threshold, { tile: true })}, ${t.vat.percent}% of the VAT limit` },
         el('span', { style: `width:${Math.min(100, Math.max(0, t.vat.percent))}%` })),
@@ -2532,7 +2587,7 @@ function entriesSection(v, list, setPeriod) {
   const groups = confirmGroups(v.entries);
   const node = el('section', { class: 'section accentries', id: 'acc-entries' },
     el('div', { class: 'spread' }, el('h2', {}, 'All entries'), el('button', { type: 'button', onclick: addEntryDialog }, 'Add an entry')),
-    groups.length ? el('div', { class: 'row' }, groups.map(g => el('button', { type: 'button', class: 'ghost small', onclick: () => confirmAllDialog(g) },
+    groups.length ? el('div', { class: 'row' }, groups.map(g => el('button', { type: 'button', class: 'ghost small', onclick: () => confirmAllDialog({ ...g, v }) },
       `Confirm all ${g.ids.length} from ${g.supplier} as recorded…`))) : null,
     el('div', { class: 'row filters accfilters' },
       el('div', { class: 'chips', role: 'group', 'aria-label': 'Money in or out' }, kindChips),
@@ -2601,7 +2656,7 @@ function viewAccounting(params) {
       accTile('Money out', formatDkk(s.expenses, { tile: true }), 'Everything the company paid'),
       accTile(loss ? 'Loss' : 'Profit', `${r > 0 ? '+' : ''}${formatDkk(r, { tile: true })}`, 'Money in minus money out', { edge: 'edge-line', valueClass: loss ? 'bad' : 'ok' }),
       accTile('Each month', aboutDkk(s.recurring.perMonth), 'Costs that repeat, per month (yearly ones ÷ 12)',
-        { sub: fromPlans.length ? `incl. ${fromPlans.map(i => i.supplier).join(', ')} from your plans` : null }),
+        { sub: s.recurring.items.length ? recurringSub(fromPlans.length, s.recurring.items.length - fromPlans.length) : null }),
       s.unconfirmed.count
         ? accTile('To confirm', `${s.unconfirmed.count} · ${formatDkk(s.unconfirmed.amount, { tile: true })}`, 'Recorded by the finance agent. Check them.',
           { edge: 'edge-warn', href: '#acc-entries', onclick: ev => { ev.preventDefault(); entries.showUnconfirmed(); } })

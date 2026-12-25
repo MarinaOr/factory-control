@@ -95,7 +95,13 @@ export class GitHub {
     const tree = await this.post('/git/trees', { base_tree: parentCommit.tree.sha, tree: items });
     const commit = await this.post('/git/commits', { message, tree: tree.sha, parents: [parent] });
     try { await this.patch(`/git/refs/heads/${encodeURIComponent(branch)}`, { sha: commit.sha }); }
-    catch (e) { if (e instanceof GitHubError && (e.status === 409 || e.status === 422)) e.conflict = true; throw e; }
+    catch (e) {
+      if (e instanceof GitHubError && (e.status === 409 || e.status === 422)) e.conflict = true;
+      // No answer (a timeout, the connection lost) or a server error: the update may have landed. commitSha lets the
+      // caller read the branch again and see.
+      else if (!(e instanceof GitHubError) || e.status >= 500) { e.uncertain = true; e.commitSha = commit.sha; }
+      throw e;
+    }
     return commit;
   }
 

@@ -441,3 +441,4 @@ img.receiptimg{max-width:100%;height:auto;border:1px solid var(--line)}
 .duo2>.section,.duo3>.section{align-content:start}
 .tiles.five .tile .value{font-size:clamp(24px,2.4vw,32px)}
 button.linkish:hover:not(:disabled),button.linkish:active:not(:disabled){background:none;color:var(--acc)}
+a.dlbutton{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:var(--r);background:var(--acc);color:var(--on);font-weight:600;text-decoration:none}

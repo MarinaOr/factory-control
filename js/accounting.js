@@ -26,7 +26,14 @@ const SOURCE = /^(?:ceo|finance-controller|import:[a-z0-9]+(?:-[a-z0-9]+)*)$/;
 const RECEIPT = /^company\/finance\/receipts\/\d{4}\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 // Never written anywhere: card numbers, bank accounts (IBAN) and CPR numbers (the same patterns as check-ledger.py).
 const SENSITIVE = [/(?<![\d.])\d(?:[ -]?\d){12,18}(?![\d.])/, /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b/, /(?<![\d.-])\d{6}-?\d{4}(?![\d.-])/];
-export const looksSensitive = text => SENSITIVE.some(re => re.test(String(text || '')));
+// R-3: on NFKC text (fullwidth letters and digits become plain ones), with a digit of any script counted as a digit.
+const digitsPlain = t => String(t || '').normalize('NFKC').replace(/\p{Nd}/gu, d => (d >= '0' && d <= '9' ? d : '0'));
+export const looksSensitive = text => { const t = digitsPlain(text); return SENSITIVE.some(re => re.test(t)); };
+// R-2: characters that break a line in some readers (Python's splitlines), or are invisible controls: C0 but tab, line
+// feed and carriage return; DEL; C1; the line and paragraph separators. Written as spaces; a row that has one is refused.
+const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]/g;
+const hasControl = t => /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]/.test(String(t || ''));
+export const withoutControls = t => String(t ?? '').replace(CONTROL, ' ');
 
 const WORD = { id: 'the id', date: 'the date', kind: 'money in or out', category: 'the type', description: 'the description', supplier: 'the supplier',
   supplier_country: 'the country', amount: 'the amount', currency: 'the currency', amount_dkk: 'the amount in DKK', vat_dkk: 'the VAT',
@@ -129,7 +136,7 @@ function records(text) {
   return out;
 }
 export const parseCsv = text => records(text).map(r => r.fields);
-const csvField = v => { const s = String(v ?? ''); return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+const csvField = v => { const s = withoutControls(v); return /[",\r\n\t]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 export const csvLine = (row, columns = LEDGER_COLUMNS) => columns.map(c => csvField(row[c])).join(',');
 
 // ---------- the ledger ----------
@@ -171,6 +178,7 @@ function rowProblems(r, ids) {
   if (r.source && !SOURCE.test(r.source)) why.push(`'${r.source}' is not ceo, finance-controller or import:<system>`);
   if (r.status === 'estimate' && !r.note.trim()) why.push('an unconfirmed entry needs a note that says where its figure comes from');
   for (const f of LEDGER_COLUMNS) if (looksSensitive(r[f])) why.push(`${WORD[f]} looks like a card or account number`);
+  for (const f of LEDGER_COLUMNS) if (hasControl(r[f])) why.push(`${WORD[f]} has an invisible control character`);
   return why;
 }
 
@@ -296,28 +304,54 @@ const latestRate = (entries, currency) => {
   return e ? [e.amount_dkk, e.amount] : null;
 };
 
-// The repeating costs now: the latest monthly payment of each cost in the last 45 days, yearly ones (in the last year)
-// ÷ 12, and the paid plans that have no such payment (from your plans).
+// R-1: the repeating costs now start from the current paid plans (subscriptions.csv). A payment belongs to a plan when
+// its supplier is the plan's supplier or starts with it as a word ("Example AI Ireland, Limited" is "Example AI"), or when
+// its description names the plan (bought from a reseller). Those payments are not counted again: the plan stands for
+// them, so the payments of a plan before an upgrade are superseded. Then the latest monthly payment of each other cost
+// in the last 45 days, and yearly ones (in the last year) ÷ 12.
+const escapeRe = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function belongsTo(e, p) {
+  const supplier = p.supplier.trim(), plan = p.plan.trim();
+  if (supplier && new RegExp(`^${escapeRe(supplier)}(?![\\p{L}\\p{N}])`, 'iu').test(e.supplier.trim())) return true;
+  // A plan name of one short word ("Pro", "Team") names too much to go by.
+  return (plan.includes(' ') || plan.length >= 8) && new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(plan)}(?![\\p{L}\\p{N}])`, 'iu').test(e.description);
+}
+// A plan's price in øre of DKK a month. A DKK price is used as it is (Danish prices include VAT); another currency is
+// without VAT, as the price page shows it: × the rate of the plan's latest payment, and × its VAT share when it had VAT.
+function planPerMonth(p, payments, all) {
+  let dkk = null;
+  if (p.currency === 'DKK') dkk = p.price;
+  else {
+    const last = payments.filter(e => e.currency === p.currency && e.amount > 0).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id))[0];
+    if (last) {
+      const vatShare = last.vat_dkk > 0 && last.amount_dkk > last.vat_dkk ? last.amount_dkk / (last.amount_dkk - last.vat_dkk) : 1;
+      dkk = Math.round(p.price * (last.amount_dkk / last.amount) * vatShare);
+    } else { const r = latestRate(all, p.currency); if (r) dkk = Math.round(p.price * r[0] / r[1]); }
+  }
+  if (dkk === null) return null; // no rate to show it in DKK
+  return p.period === 'yearly' ? Math.round(dkk / 12) : dkk;
+}
 function recurringNow(all, today, plans) {
+  const paid = (plans || []).filter(p => p.price > 0);
+  const spent = all.filter(e => e.kind === 'expense' && e.date <= today);
+  const items = [];
+  const covered = new Set();
+  for (const p of paid) {
+    const payments = spent.filter(e => belongsTo(e, p));
+    for (const e of payments) covered.add(e);
+    const perMonth = planPerMonth(p, payments, all);
+    if (perMonth !== null) items.push({ supplier: p.supplier, description: p.plan, perMonth, fromPlans: true });
+  }
   const latest = new Map();
-  for (const e of all) {
-    if (e.kind !== 'expense' || !['monthly', 'yearly'].includes(e.recurring) || e.date > today) continue;
+  for (const e of spent) {
+    if (covered.has(e) || !['monthly', 'yearly'].includes(e.recurring)) continue;
     if (e.date < addDays(today, e.recurring === 'monthly' ? -45 : -366)) continue;
     const key = `${e.recurring}\u0000${e.supplier.trim().toLowerCase()}\u0000${stem(e.description)}`;
     const had = latest.get(key);
     if (!had || e.date > had.date || (e.date === had.date && e.id > had.id)) latest.set(key, e);
   }
-  const items = [...latest.values()].map(e => ({ supplier: e.supplier, description: e.description, perMonth: e.recurring === 'yearly' ? Math.round(e.amount_dkk / 12) : e.amount_dkk,
-    fromPlans: false, id: e.id }));
-  const paid = new Set(items.map(i => i.supplier.trim().toLowerCase()));
-  for (const p of plans || []) {
-    if (!(p.price > 0) || paid.has(p.supplier.trim().toLowerCase())) continue;
-    let dkk = null;
-    if (p.currency === 'DKK') dkk = p.price;
-    else { const r = latestRate(all, p.currency); if (r) dkk = Math.round(p.price * r[0] / r[1]); }
-    if (dkk === null) continue; // no rate to show it in DKK
-    items.push({ supplier: p.supplier, description: p.plan, perMonth: p.period === 'yearly' ? Math.round(dkk / 12) : dkk, fromPlans: true });
-    paid.add(p.supplier.trim().toLowerCase());
+  for (const e of latest.values()) {
+    items.push({ supplier: e.supplier, description: e.description, perMonth: e.recurring === 'yearly' ? Math.round(e.amount_dkk / 12) : e.amount_dkk, fromPlans: false, id: e.id });
   }
   items.sort((a, b) => b.perMonth - a.perMonth);
   return { perMonth: items.reduce((n, i) => n + i.perMonth, 0), items };
@@ -364,6 +398,7 @@ export function summarise(entries, { from = null, to = null, today = null, plans
   };
 }
 
+export const VAT_TURNOVER = ['sales', 'subscriptions'];
 // Rough tax figures: never advice. Money in øre, tax rounded to whole DKK.
 export function taxView(summary, rules, { year, last12 } = {}) {
   const estimates = (Array.isArray(rules?.estimates) ? rules.estimates : []).map(e => {
@@ -376,7 +411,8 @@ export function taxView(summary, rules, { year, last12 } = {}) {
   let vat;
   if (v.registered === true) vat = { registered: true, toPay: summary.vatCharged - summary.vatPaid, note: v.note || '' };
   else {
-    const turnover = (last12 || summary).income, threshold = Math.round((Number(v.registration_threshold_dkk) || 0) * 100);
+    // R-6: only sales and subscriptions count towards the VAT limit, not grants or other income.
+    const turnover = (last12 || summary).byCategory.filter(c => VAT_TURNOVER.includes(c.category)).reduce((n, c) => n + c.amount, 0), threshold = Math.round((Number(v.registration_threshold_dkk) || 0) * 100);
     const share = threshold > 0 ? turnover / threshold : 0;
     vat = { registered: false, turnover, threshold, percent: Math.floor(share * 100), level: share >= 1 ? 'over' : share >= 0.75 ? 'close' : 'ok', note: v.note || '' };
   }
@@ -451,9 +487,9 @@ export function addEntry(ledgerText, row, { receipt = null } = {}) {
   const base = ensureNewline(String(ledgerText ?? ''));
   const id = nextId(base);
   const receiptPath = receipt ? receiptPathOf(id, row.date, row.description, receipt) : null;
-  const full = { ...row, id, receipt: receiptPath || '' };
+  const full = Object.fromEntries(LEDGER_COLUMNS.map(c => [c, withoutControls(c === 'id' ? id : c === 'receipt' ? receiptPath || '' : row[c])]));
   return { id, text: `${base}${csvLine(full)}\n`, receiptPath, row: full,
-    message: `finance: ${id} ${row.kind} ${row.amount_dkk} DKK, ${row.description} (CEO, Factory Control)` };
+    message: `finance: ${id} ${full.kind} ${full.amount_dkk} DKK, ${full.description} (CEO, Factory Control)` };
 }
 
 // Estimate entries of the same supplier and amount (2 or more), for "Confirm all".
@@ -473,11 +509,13 @@ export function confirmGroups(entries) {
 export function confirmEntries(ledgerText, changes, { today } = {}) {
   const text = String(ledgerText ?? ''), recs = records(text);
   const byId = new Map(recs.slice(1).filter(r => r.fields.length === LEDGER_COLUMNS.length).map(r => [r.fields[0], r]));
-  const edits = [], receiptPaths = {}, done = [];
+  const edits = [], receiptPaths = {}, done = [], skipped = [];
   for (const c of changes) {
     const rec = byId.get(c.id);
-    if (!rec) throw new Error(`${c.id} is not in the accounts any more. Press Refresh.`);
+    if (!rec) { if (c.expect) { skipped.push(c.id); continue; } throw new Error(`${c.id} is not in the accounts any more. Press Refresh.`); }
     const row = Object.fromEntries(LEDGER_COLUMNS.map((k, i) => [k, rec.fields[i]]));
+    // R-4: expect = the row as the CEO saw it. When it is no longer unconfirmed, or its amount or date changed, leave it alone.
+    if (c.expect && (row.status !== 'estimate' || row.amount_dkk !== c.expect.amount_dkk || row.date !== c.expect.date)) { skipped.push(c.id); continue; }
     if (c.date) row.date = c.date;
     if (c.amount_dkk) { row.amount_dkk = c.amount_dkk; if (row.currency === 'DKK') row.amount = c.amount_dkk; }
     if (c.vat_dkk) row.vat_dkk = c.vat_dkk;
@@ -490,8 +528,8 @@ export function confirmEntries(ledgerText, changes, { today } = {}) {
   edits.sort((a, b) => b[0].start - a[0].start);
   let out = text;
   for (const [rec, line] of edits) out = out.slice(0, rec.start) + line + out.slice(rec.end);
-  const message = done.length === 1
+  const message = !done.length ? null : done.length === 1
     ? `finance: confirm ${done[0].id} ${done[0].amount_dkk} DKK, ${done[0].description} (CEO, Factory Control)`
     : `finance: confirm ${done.length} entries as recorded, ${done.map(r => r.id).join(', ')} (CEO, Factory Control)`;
-  return { text: out, message, receiptPaths };
+  return { text: out, message, receiptPaths, done: done.map(r => r.id), skipped };
 }
