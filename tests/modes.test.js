@@ -230,9 +230,9 @@ test('MODE-2-3: departments that come back on are listed as back on', NEEDS, () 
 
 // ---------- MODE-4-3 release files ----------
 
-test('MODE-4-3: the service worker caches version v9 (TH-1-3), with every module in js/', () => {
+test('MODE-4-3: the service worker caches version v10 (ACC-4-2), with every module in js/', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const CACHE = 'factory-control-v9';/);
+  assert.match(sw, /const CACHE = 'factory-control-v10';/);
   const shell = (/const SHELL = \[([\s\S]*?)\];/.exec(sw) || [])[1] || '';
   for (const f of readdirSync(new URL('../js/', import.meta.url)).filter(f => f.endsWith('.js'))) {
     assert.match(shell, new RegExp(`'(\\./)?js/${f.replace('.', '\\.')}'`), `js/${f} is in SHELL`);

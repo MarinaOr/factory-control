@@ -2,6 +2,7 @@
 // Run: FACTORY_DIR=../factory node tests/e2e.mjs   (screenshots go to SHOTS_DIR, default tests/screenshots)
 import { createRequire } from 'node:module';
 import { TT_AUDIT_1, TT_REVIEW_1, TT_AUDIT_2, TT_REVIEW_2, BB_AUDIT_1, BB_REVIEW_1 } from './quality-fixtures.mjs';
+import * as F from './accounting-fixtures.mjs';
 import { createServer } from 'node:http';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -33,10 +34,18 @@ function branchFrom(base, name, files, message) {
   refs.set(name, putCommit(putTree(map), [refs.get(base)].filter(Boolean), message));
 }
 
-// Seed main from the Factory checkout (tracked files, as on GitHub).
+// Seed main from the Factory checkout (tracked files, as on GitHub): its templates, agents, workflows and company files.
+// Factory's own products, videos and proposals are left out: the products, videos and proposals below are the e2e's own
+// invented ones, so every count the steps check comes from this file, never from what Factory holds today (MF-5-1).
 const tracked = execFileSync('git', ['ls-files'], { cwd: FACTORY, encoding: 'utf8' }).split('\n').filter(Boolean);
+const OWN_CONTENT = /^(apps|studio)\/[^/]+\//; // apps/<slug>/… and studio/<slug>/… (the folders' own .gitkeep stays)
 const main = new Map();
-for (const p of tracked) { try { main.set(p, putBlob(readFileSync(join(FACTORY, p), 'utf8'))); } catch { /* binary or missing */ } }
+for (const p of tracked.filter(p => !OWN_CONTENT.test(p))) { try { main.set(p, putBlob(readFileSync(join(FACTORY, p), 'utf8'))); } catch { /* binary or missing */ } }
+// proposals.md: its introduction and format block only (up to the end of the first ``` block), without Factory's proposals.
+if (main.has('company/proposals.md')) {
+  const text = blobs.get(main.get('company/proposals.md')), fence = /```[^]*?```\n?/.exec(text);
+  main.set('company/proposals.md', putBlob(fence ? text.slice(0, fence.index + fence[0].length) : '# Proposals for the CEO\n'));
+}
 refs.set('main', putCommit(putTree(main), [], 'seed'));
 
 const render = (dir, dest, values) => Object.fromEntries([...filesAt('main')].filter(([p]) => p.startsWith(dir + '/'))
@@ -150,6 +159,9 @@ const failBlobs = new Set(), slow = { trees: 0, metrics: 0, reports: 0 };
 const reportReads = { served: 0 }; // QL-2-1: blob reads of test audits and code reviews
 // KPI-2-4: when the runs file was sent (how many times).
 const metricsReads = { served: 0 };
+// ACC-2-2: blobs created through the API (binary ones kept as bytes), and every git write in order: ['blob', encoding, sha],
+// ['tree', paths], ['commit', message]. ACC-2-3: race.left ref updates of main are beaten by someone else's commit (race.move).
+const binBlobs = new Map(), gitLog = [], race = { left: 0, move: null };
 // MODEL-2-1: reads of the agent files on main (.claude/agents/<id>.md), as blobs or through the contents API.
 const agentReads = { blobs: 0, contents: 0 };
 
@@ -178,10 +190,20 @@ function api(method, path, query, body) {
     return [200, { sha: t, tree: [...trees.get(t)].map(([path, sha]) => ({ path, sha, type: 'blob', mode: '100644' })) }];
   }
   if ((m = /^\/git\/blobs\/(\w+)$/.exec(p)) && failBlobs.has(m[1])) return [500, { message: 'Server Error' }];
+  if ((m = /^\/git\/blobs\/(\w+)$/.exec(p)) && binBlobs.has(m[1])) return [200, { content: binBlobs.get(m[1]).toString('base64'), encoding: 'base64', size: binBlobs.get(m[1]).length }];
   if ((m = /^\/git\/blobs\/(\w+)$/.exec(p))) return blobs.has(m[1]) ? [200, { content: b64(blobs.get(m[1])), encoding: 'base64' }] : [404, {}];
+  if (p === '/git/blobs' && method === 'POST') { // as GitHub: { content, encoding: 'utf-8' | 'base64' } → { sha }
+    if (typeof body.content !== 'string') return [422, { message: 'content must be a string' }];
+    let sha;
+    if (body.encoding === 'base64') { const bytes = Buffer.from(body.content, 'base64'); sha = sha1('blob' + bytes.toString('latin1')); binBlobs.set(sha, bytes); }
+    else sha = putBlob(body.content);
+    gitLog.push(['blob', body.encoding || 'utf-8', sha]);
+    return [201, { sha, url: `https://api.github.com${R}/git/blobs/${sha}` }];
+  }
   if ((m = /^\/contents\/(.+)$/.exec(p))) {
     const files = treeOf(query.get('ref') || 'main') ? filesAt(query.get('ref') || 'main') : new Map();
     const s = files.get(m[1]);
+    if (s && binBlobs.has(s)) return [200, { content: binBlobs.get(s).toString('base64'), encoding: 'base64', sha: s, path: m[1] }];
     if (s && blobs.get(s).length > 1e6) return [200, { content: '', encoding: 'none', sha: s, path: m[1], size: blobs.get(s).length }]; // as GitHub: over 1 MB, use the blob API
     return s ? [200, { content: b64(blobs.get(s)), sha: s, path: m[1] }] : [404, { message: 'Not Found' }];
   }
@@ -189,11 +211,17 @@ function api(method, path, query, body) {
   if ((m = /^\/git\/commits\/(\w+)$/.exec(p))) return [200, { sha: m[1], tree: { sha: commits.get(m[1]).tree } }];
   if (p === '/git/trees' && method === 'POST') {
     const map = new Map(trees.get(body.base_tree));
-    for (const it of body.tree) it.sha === null ? map.delete(it.path) : map.set(it.path, putBlob(it.content));
+    for (const it of body.tree) {
+      if (it.sha === null) map.delete(it.path);
+      else if (it.sha !== undefined) { if (!blobs.has(it.sha) && !binBlobs.has(it.sha)) return [422, { message: `tree.sha ${it.sha} is not a valid blob` }]; map.set(it.path, it.sha); }
+      else map.set(it.path, putBlob(it.content));
+    }
+    gitLog.push(['tree', body.tree.map(it => it.path)]);
     return [201, { sha: putTree(map) }];
   }
-  if (p === '/git/commits' && method === 'POST') return [201, { sha: putCommit(body.tree, body.parents, body.message) }];
+  if (p === '/git/commits' && method === 'POST') { gitLog.push(['commit', body.message]); return [201, { sha: putCommit(body.tree, body.parents, body.message) }]; }
   if ((m = /^\/git\/refs\/heads\/(.+)$/.exec(p)) && method === 'PATCH') {
+    if (m[1] === 'main' && race.left > 0) { race.left--; race.move(); } // someone else commits first
     if (commits.get(body.sha).parents[0] !== refs.get(m[1])) return [422, { message: 'Update is not a fast forward' }];
     refs.set(m[1], body.sha); calls.push(['commit', m[1], commits.get(body.sha).message]); return [200, {}];
   }
@@ -1002,7 +1030,9 @@ await step('edit a workflow: change agents, add a step; rules block a bad change
   // A change that breaks a rule: code before tests.
   await page.getByRole('button', { name: 'Build one story (TDD loop)', exact: true }).click();
   await row('Red: failing tests').getByRole('button', { name: 'Move Red: failing tests down' }).click();
-  await page.getByText(/keep red → green → checks → audit → review in this order/).waitFor();
+  // The rule's wording lists the steps from Factory's workflow-rules.json (Factory adds steps over time), so compute it.
+  const order = JSON.parse(textAt('main', 'company/workflow-rules.json')).order.find(o => o.workflow === 'build-story').steps;
+  await page.getByText(`keep ${order.join(' → ')} in this order`, { exact: false }).waitFor();
   assert.ok(await page.locator('.unsaved').getByRole('button', { name: 'Save' }).isDisabled(), 'cannot save while a rule is broken');
   await page.screenshot({ path: join(SHOTS, 'workflow-rule-broken.png') });
   await row('Red: failing tests').getByRole('button', { name: 'Move Red: failing tests up' }).click();
@@ -1782,6 +1812,444 @@ await step('MODE-5-3: mode names without Latin letters get valid, unique ids', a
   } finally { await p.context().close(); }
 });
 
+// ---------- Accounting (ACC-2, ACC-3, ACC-4, ACC-5) ----------
+// The figures are tests/accounting-fixtures.mjs (invented), seeded here whatever Factory holds. The pages run on a fixed
+// clock, 20 Dec 2026 in Copenhagen, so "this year", the 45-day window and the VAT window are the fixtures' own on any day.
+// DOM contract chosen for these steps, beyond the spec's words: the screen is #accounting with the h1 "Accounting"; its
+// parts are section.section with their h2 ("Month by month", "Where the money goes", "Your plans", "Tax and VAT", "All
+// entries"); headline tiles are .tile with their title as an element of its own (like the KPI screen); on desktop each
+// entry is a <tr> of the All entries table; the period hash values are this-month, last-3-months, this-year, last-year
+// and all-time; dialogs are role="dialog" with their h2, the "Confirm all 2…" summary included (not a native confirm);
+// the currency select is labelled "Currency"; "Choose a file" is the file input without `capture`.
+const FIN = 'company/finance/';
+const setFinance = (files, msg = 'finance files') => branchFrom('main', 'main', Object.fromEntries(Object.entries(files).map(([k, v]) => [FIN + k, v])), msg);
+const FULL = { 'ledger.csv': F.LEDGER, 'subscriptions.csv': F.SUBSCRIPTIONS, 'categories.json': F.CATEGORIES_JSON, 'tax-rules.json': F.TAX_RULES,
+  [F.RECEIPT_L5.slice(FIN.length)]: F.RECEIPT_L5_BYTES };
+const ACC_CLOCK = new Date('2026-12-20T11:00:00Z');
+async function accPage(hash, opts = { viewport: { width: 1280, height: 900 } }) {
+  const p = await newPage({ timezoneId: 'Europe/Copenhagen', locale: 'en-GB', ...opts });
+  await p.clock.setFixedTime(ACC_CLOCK);
+  await p.goto(URL0);
+  await p.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+  await p.goto(URL0 + hash); await p.reload();
+  await synced(p);
+  return p;
+}
+const ledgerNow = () => textAt('main', FIN + 'ledger.csv');
+const entryRow = (pg, text) => section(pg, 'All entries').locator('tr', { hasText: text });
+const commitsSoFar = () => calls.filter(c => c[0] === 'commit').length;
+const addDialog = pg => pg.getByRole('dialog').filter({ has: pg.getByRole('heading', { name: 'Add an entry' }) });
+const textOf = async loc => { await loc.first().waitFor(); return (await loc.first().innerText()).replace(/\s+/g, ' '); };
+async function fillEntry(dlg, e) {
+  if (e.kind === 'income') await dlg.getByLabel('Money in', { exact: true }).check();
+  await dlg.getByLabel('Type', { exact: true }).selectOption({ label: e.type });
+  await dlg.getByLabel('What was it for?').fill(e.what);
+  await dlg.getByLabel(e.kind === 'income' ? 'Who paid you?' : 'Who did you pay?').fill(e.who);
+  if (e.country) await dlg.getByLabel('Their country').selectOption({ label: e.country });
+  await dlg.getByLabel('Amount', { exact: true }).fill(e.amount);
+  if (e.currency) await dlg.getByLabel('Currency').selectOption(e.currency);
+  if (e.dkk) await dlg.getByLabel('Amount in DKK, as on your bank or card statement').fill(e.dkk);
+  if (e.repeats) await dlg.getByLabel(e.repeats, { exact: true }).check();
+  if (e.file) await dlg.locator('input[type=file]:not([capture])').setInputFiles(e.file);
+}
+// Someone else (the finance agent) adds a row on main.
+const nextIdIn = text => `L-${String(Math.max(0, ...[...text.matchAll(/^L-(\d+),/gm)].map(m => +m[1])) + 1).padStart(4, '0')}`;
+const someoneAdds = what => {
+  const t = ledgerNow();
+  setFinance({ 'ledger.csv': t + F.ledgerLine({ id: nextIdIn(t), date: '2026-12-19', kind: 'expense', category: 'fees', description: what, supplier: 'Example Bank',
+    supplier_country: 'DK', amount: '10.00', currency: 'DKK', amount_dkk: '10.00', vat_dkk: '0.00', recurring: 'none', status: 'estimate', source: 'finance-controller', note: 'statement fee' }) + '\n' },
+  'finance-controller records a fee');
+};
+const visibleTextarea = (pg, start) => pg.waitForFunction(s => [...document.querySelectorAll('textarea')].some(t => t.checkVisibility() && t.value.startsWith(s)), start, { timeout: 10000 });
+
+await step('ACC-5-16: before the accounts exist, the screen says how they come', async () => {
+  setFinance({ 'ledger.csv': null, 'subscriptions.csv': null, 'categories.json': null, 'tax-rules.json': null, 'receipts/README.md': null }, 'no accounts yet');
+  const p = await accPage('#accounting');
+  try {
+    await p.getByRole('heading', { name: 'Accounting', level: 1 }).waitFor();
+    await p.getByText("Accounting isn't set up in your Factory repository yet. It comes with the pull request that adds the accounts. Merge it, then press Refresh.").waitFor();
+    assert.equal(await p.locator('main .tile').count(), 0, 'no tiles');
+  } finally { await p.context().close(); }
+});
+
+await step('ACC-5-16 / ACC-5-17: an empty ledger shows a first-steps card; the plans and the missing tax rules still show', async () => {
+  setFinance({ 'ledger.csv': F.EMPTY_LEDGER, 'subscriptions.csv': F.SUBSCRIPTIONS, 'categories.json': F.CATEGORIES_JSON }, 'accounts: header only');
+  const p = await accPage('#accounting');
+  try {
+    await p.getByText('No money in or out recorded yet.').waitFor();
+    await p.getByText('Add your first cost, for example your Claude subscription, or ask the finance agent to record the costs it already knows.').waitFor();
+    assert.ok(await p.getByRole('button', { name: 'Ask the finance agent to record known costs' }).isVisible());
+    assert.ok(await p.getByRole('button', { name: 'Add an entry' }).first().isVisible());
+    assert.equal(await tile(p, 'Money out').count(), 0, 'no tiles on an empty ledger');
+    assert.equal(await p.getByRole('heading', { name: 'Month by month' }).count(), 0, 'no chart');
+    await section(p, 'Your plans').getByText('Anthropic · Claude Pro').waitFor();
+    await section(p, 'Tax and VAT').getByText("The tax advisor hasn't written the rules yet.").waitFor();
+    assert.ok(await section(p, 'Tax and VAT').getByRole('button', { name: 'Ask the tax advisor' }).isVisible());
+    await p.screenshot({ path: join(SHOTS, 'accounting-empty.png'), fullPage: true });
+    await p.goto(URL0 + '#overview');
+    const money = p.locator('.card', { has: p.getByRole('heading', { name: 'Money', exact: true }) });
+    await money.getByText('Nothing recorded yet.').waitFor({ timeout: 15000 });
+    assert.ok(await money.getByRole('link', { name: 'Add your first cost' }).isVisible());
+  } finally { await p.context().close(); }
+});
+
+await step('ACC-3 / ACC-5-2..5-10: the Accounting screen: tiles, month by month, where the money goes, plans, tax and VAT, entries', async () => {
+  setFinance(FULL, 'accounts with entries');
+  const p = await accPage('#accounting');
+  try {
+    await p.getByRole('heading', { name: 'Accounting', level: 1 }).waitFor();
+    await p.getByText('Money in and out of the company, your plans, and a rough look at tax. A view for you, not your official bookkeeping.').waitFor();
+    // ACC-5-4: the period, This year by default, with its range in words.
+    const period = p.getByLabel('Period');
+    assert.deepEqual(await period.evaluate(n => [...n.options].map(o => o.text)), ['This month', 'Last 3 months', 'This year', 'Last year', 'All time']);
+    assert.equal(await period.evaluate(n => n.options[n.selectedIndex].text), 'This year');
+    await p.getByText('1 Jan – 20 Dec 2026').waitFor();
+    // ACC-5-5: the tiles. The year so far is a loss: 500.00 in, 598.90 out.
+    const tileText = name => textOf(tile(p, name));
+    assert.match(await tileText('Money in'), /\b500 DKK\b.*From sales and other income|From sales and other income.*\b500 DKK\b/);
+    assert.match(await tileText('Money out'), /598\.90 DKK/);
+    assert.match(await tileText('Money out'), /Everything the company paid/);
+    assert.match(await tileText('Loss'), /\u221298\.90 DKK/, 'a loss with a real minus sign and the word Loss');
+    assert.match(await tileText('Loss'), /Money in minus money out/);
+    assert.equal(await tile(p, 'Profit').count(), 0);
+    assert.match(await tileText('Each month'), /≈ (288|287\.90) DKK/);
+    assert.match(await tileText('Each month'), /Costs that repeat, per month \(yearly ones ÷ 12\)/);
+    assert.match(await tileText('To confirm'), /3 · 414 DKK/);
+    assert.match(await tileText('To confirm'), /Recorded by the finance agent\. Check them\./);
+    // ACC-5-16: the banner for unconfirmed costs.
+    await p.getByText("The finance agent recorded 3 costs it knows about. Check each against your bank or card statement, then confirm it, or say what's wrong.").waitFor();
+    assert.ok(await p.getByRole('button', { name: 'Show them' }).isVisible());
+    // ACC-5-6: month by month, in words and as a table.
+    const mbm = section(p, 'Month by month');
+    assert.match(await textOf(mbm.locator('figcaption')), /Money out was higher than money in in 2 of 12 months\. Most out: Nov 2026, 295\.30 DKK\./);
+    assert.ok(await mbm.locator('figure [aria-hidden="true"]').count() > 0, 'the plot is hidden from screen readers');
+    const months = mbm.locator('table tbody tr');
+    assert.equal(await months.count(), 12);
+    assert.match(await textOf(months.filter({ hasText: 'Dec 2026' })), /500\.00 DKK.*165\.60 DKK/);
+    assert.match(await textOf(months.filter({ hasText: 'Nov 2026' })), /0\.00 DKK.*295\.30 DKK/);
+    // ACC-5-7: where the money goes, by type (default) and by product, with shares.
+    const where = section(p, 'Where the money goes');
+    assert.equal(await where.getByRole('button', { name: 'By type' }).getAttribute('aria-pressed'), 'true');
+    let w = await textOf(where);
+    assert.match(w, /AI tools and subscriptions.{0,40}414(\.00)? DKK · 69%/);
+    assert.match(w, /Domain names.{0,40}120(\.00)? DKK · 20%/);
+    const order = ['AI tools and subscriptions', 'Domain names', 'Hosting and cloud services', 'Software and apps'].map(t => w.indexOf(t));
+    assert.deepEqual(order, [...order].sort((a, b) => a - b), 'sorted by amount');
+    assert.match(w, /Where money comes from.*Sales.{0,40}500(\.00)? DKK · 100%/);
+    await where.getByRole('button', { name: 'By product' }).click();
+    assert.equal(await where.getByRole('button', { name: 'By product' }).getAttribute('aria-pressed'), 'true');
+    w = await textOf(where);
+    assert.match(w, /Company.{0,40}(561\.60|562) DKK · 94%/);
+    // ACC-5-8: your plans, paid first, then free; the plan changes.
+    const plansText = await textOf(section(p, 'Your plans'));
+    assert.match(plansText, /Anthropic · Claude Pro.*\$20\.00 a month.*since 1 Oct 2026/);
+    assert.match(plansText, /Example CI · Free.*500 build minutes a month/);
+    assert.ok(plansText.indexOf('Example CI · Free') > plansText.indexOf('GitHub · Team'), 'free plans after the paid ones');
+    assert.match(plansText, /Plan changes.*15 Nov 2026 · GitHub: Free → Team/);
+    assert.match(plansText, /Ended[^.]{0,40}Old Tool|Old Tool[^.]{0,40}Ended/);
+    await section(p, 'Your plans').getByText('Free', { exact: true }).first().waitFor();
+    // ACC-5-9: tax and VAT, as an estimate.
+    const tax = section(p, 'Tax and VAT');
+    const taxText = await textOf(tax);
+    for (const t of ['Rough estimates to help you plan. Not tax advice: check with an accountant before you decide.', 'Rules checked 20 Dec 2026 by the tax advisor',
+      'Not registered yet: no VAT or business tax set up.', 'Register for VAT before sales pass the limit in 12 months.', 'If you register as a sole trader',
+      'No profit this year, so no tax on profit (estimate).', 'What this leaves out:', 'Leaves out deductions and the personal allowance.', 'A rough share of sales',
+      'Not verified', 'Register the company before you start selling.']) assert.ok(taxText.includes(t), `Tax and VAT says "${t}"`);
+    assert.match(taxText, /Sales in the last 12 months: 500(\.00)? DKK of 50,000 DKK \(1%\)/);
+    assert.match(taxText, /≈ 50 DKK/, '10% of money in');
+    const meter = tax.getByRole('meter');
+    assert.deepEqual(await meter.evaluate(n => ['aria-valuemin', 'aria-valuemax', 'aria-valuenow'].map(a => n.getAttribute(a))), ['0', '50000', '500']);
+    assert.match(await meter.getAttribute('aria-valuetext'), /^500(\.00)? DKK of 50,000 DKK, 1% of the VAT limit$/);
+    const source = tax.getByRole('link', { name: /^skat\.dk ↗$/ }).first();
+    assert.equal(await source.getAttribute('href'), 'https://skat.dk/');
+    // ACC-5-10: all entries of the period, newest first, with filters.
+    const list = section(p, 'All entries');
+    const status = list.getByRole('status');
+    const statusIs = re => status.filter({ hasText: re }).waitFor({ timeout: 10000 });
+    await statusIs(/^Showing 7 of 7 entries · 598\.90 DKK out · 500\.00 DKK in$/);
+    const dates = await list.locator('tbody tr').evaluateAll(rs => rs.map(r => (/\d{1,2} [A-Z][a-z]{2} 20\d\d/.exec(r.textContent) || [''])[0]));
+    assert.deepEqual(dates, ['15 Dec 2026', '3 Dec 2026', '1 Dec 2026', '25 Nov 2026', '20 Nov 2026', '3 Nov 2026', '3 Oct 2026'], 'newest first');
+    const oct = await textOf(entryRow(p, 'Claude Pro, October'));
+    assert.match(oct, /\u2212138\.00 DKK/); assert.match(oct, /\$20\.00/); assert.match(oct, /Unconfirmed — recorded by the finance agent/);
+    assert.match(await textOf(entryRow(p, 'Domain, one year')), /incl\. 24\.00 VAT/);
+    assert.match(await textOf(entryRow(p, 'Domain, one year')), /Company/);
+    assert.match(await textOf(entryRow(p, 'First sales, December')), /\+500\.00 DKK/);
+    assert.equal(await list.getByText('Unconfirmed — recorded by the finance agent').count(), 3);
+    await list.getByLabel('Status').selectOption({ label: 'Unconfirmed' });
+    await statusIs(/^Showing 3 of 7 entries · 414\.00 DKK out · 0\.00 DKK in$/);
+    await list.getByRole('link', { name: 'Clear', exact: true }).or(list.getByRole('button', { name: 'Clear', exact: true })).first().click();
+    await statusIs(/^Showing 7 of 7 entries/);
+    await list.getByLabel('Search').fill('hosting');
+    await statusIs(/^Showing 1 of 7 entries · 37\.30 DKK out/);
+    await list.getByLabel('Search').fill('nothing like this');
+    await list.getByText('No entries match these filters.').waitFor();
+    await list.getByText('Clear filters').click();
+    await statusIs(/^Showing 7 of 7 entries/);
+    await tile(p, 'To confirm').click();
+    await statusIs(/^Showing 3 of 7 entries/);
+    await list.getByText('Clear', { exact: true }).first().click();
+    // ACC-2-6: a PDF receipt opens from the API, as a Blob URL (a new tab, or a download where the browser can't show it).
+    const opened = Promise.race([p.context().waitForEvent('page').then(x => x.url()), p.waitForEvent('download').then(d => d.url())]);
+    await entryRow(p, 'Hosting, November').getByText('View receipt').click();
+    assert.match(await opened, /^blob:/, 'a Blob URL, never a link with the token');
+    // ACC-3-9 / ACC-5-2: the footer and the files on GitHub.
+    await p.getByText("A management view for you. Not your official bookkeeping: once the company is registered, a registered bookkeeping system is required by law (see the tax advisor's notes).").waitFor();
+    for (const [name, file] of [['ledger', 'ledger.csv'], ['plans', 'subscriptions.csv'], ['types', 'categories.json'], ['tax rules', 'tax-rules.json']]) {
+      const a = p.getByRole('link', { name, exact: true });
+      assert.equal(await a.getAttribute('href'), `https://github.com/o/Factory/blob/main/company/finance/${file}`, name);
+      assert.equal(await a.getAttribute('target'), '_blank', `${name} opens in a new tab`);
+    }
+    await p.screenshot({ path: join(SHOTS, 'accounting.png'), fullPage: true });
+    // ACC-2-4 / ACC-5-15: "Not right…" and "Ask the finance agent…" use the ask dialog, prefilled.
+    await entryRow(p, 'Claude Pro, December').getByRole('button', { name: /^Not right(…|\.\.\.)$/ }).click();
+    await visibleTextarea(p, 'Entry L-0004 (Claude Pro, December) is not right: ');
+    await p.reload(); await synced(p);
+    await p.getByRole('button', { name: /^Ask the finance agent(…|\.\.\.)$/ }).click();
+    await visibleTextarea(p, '/finance record');
+  } finally { await p.context().close(); }
+});
+
+await step('ACC-5-4: the period is kept in the hash and changes the tiles and the entries', async () => {
+  const p = await accPage('#accounting');
+  try {
+    await tile(p, 'Money out').waitFor();
+    await p.getByLabel('Period').selectOption({ label: 'Last year' });
+    await p.waitForFunction(() => location.hash === '#accounting?period=last-year');
+    await tile(p, 'Money out').filter({ hasText: '499.95 DKK' }).waitFor();
+    await p.getByText('1 Jan – 31 Dec 2025').waitFor();
+    await section(p, 'All entries').getByRole('status').filter({ hasText: /^Showing 1 of 1 entr/ }).waitFor();
+    await p.getByLabel('Period').selectOption({ label: 'All time' });
+    await p.waitForFunction(() => location.hash === '#accounting?period=all-time');
+    await section(p, 'All entries').getByRole('status').filter({ hasText: /^Showing 8 of 8 entries · 1,098\.85 DKK out · 500\.00 DKK in$/ }).waitFor();
+    await p.getByLabel('Period').selectOption({ label: 'This month' });
+    await p.waitForFunction(() => location.hash === '#accounting?period=this-month');
+    await tile(p, 'Money out').filter({ hasText: '165.60 DKK' }).waitFor();
+    await p.goto(URL0 + '#accounting?period=last-3-months');
+    await p.waitForFunction(() => { const s = [...document.querySelectorAll('select')].find(x => x.labels?.[0]?.textContent.trim() === 'Period'); return s && s.options[s.selectedIndex].text === 'Last 3 months'; });
+    assert.equal(await p.evaluate(() => Object.keys(localStorage).filter(k => /period|account/i.test(k)).length), 0, 'the period is kept nowhere else');
+  } finally { await p.context().close(); }
+});
+
+await step('ACC-5-16 / ACC-1-2: lines that cannot be read are listed and left out of the totals', async () => {
+  setFinance({ 'ledger.csv': F.LEDGER + F.ledgerLine({ ...F.ROWS[0], id: 'L-0009', date: '2026-13-01' }) + '\n' + F.ledgerLine({ ...F.ROWS[0], id: 'L-0010', amount: '12.5' }) + '\n' }, 'two bad lines');
+  const p = await accPage('#accounting');
+  try {
+    await p.getByText('2 lines in the accounts could not be read and are left out of the totals:', { exact: false }).waitFor();
+    assert.match(await p.locator('main').innerText(), /Line 1[01]: [^\n]*2026-13-01[^\n]*not a real date/);
+    assert.match(await textOf(tile(p, 'Money out')), /598\.90 DKK/, 'the bad lines are not counted');
+    assert.ok(await p.getByRole('link', { name: 'Open the file on GitHub' }).isVisible());
+  } finally { await p.context().close(); setFinance({ 'ledger.csv': F.LEDGER }, 'fixed'); }
+});
+
+await step('ACC-5-17 / ACC-3-10: the Overview\'s Money card: the result this year, repeating costs and entries to confirm', async () => {
+  const p = await accPage('#overview');
+  try {
+    const money = p.locator('.card', { has: p.getByRole('heading', { name: 'Money', exact: true }) });
+    await money.filter({ hasText: /Loss this year: 98\.90 DKK/ }).waitFor({ timeout: 15000 });
+    const text = await textOf(money);
+    assert.match(text, /≈ (288|287\.90) DKK a month in repeating costs/);
+    assert.match(text, /3 entries to confirm/);
+    const link = money.getByRole('link', { name: 'See accounting' });
+    assert.equal(await link.getAttribute('href'), '#accounting?period=this-year');
+    await link.click();
+    await p.getByRole('heading', { name: 'Accounting', level: 1 }).waitFor();
+    assert.equal(await p.getByLabel('Period').evaluate(n => n.options[n.selectedIndex].text), 'This year');
+  } finally { await p.context().close(); }
+});
+
+await step('ACC-3-1 / ACC-5-2: on a phone, Accounting is in the More menu and fits at 360px, entries as cards', async () => {
+  const p = await accPage('#overview', { ...devices['Pixel 7'], viewport: { width: 360, height: 780 } });
+  try {
+    await p.locator('#tabs').getByRole('button', { name: 'More', exact: true }).click();
+    const link = p.locator('#more-menu').getByRole('link', { name: /^Accounting\b/ });
+    assert.ok((await link.innerText()).includes('Money in and out, tax'));
+    await link.click();
+    await p.getByRole('heading', { name: 'Accounting', level: 1 }).waitFor();
+    assert.equal(new URL(p.url()).hash.split('?')[0], '#accounting');
+    await tile(p, 'Money out').waitFor();
+    const list = section(p, 'All entries');
+    await list.getByText('Claude Pro, October').waitFor();
+    assert.equal(await list.locator('th').evaluateAll(ns => ns.filter(n => n.checkVisibility()).length), 0, 'no table header on a phone');
+    assert.ok(await list.getByRole('button', { name: /^Confirm(…|\.\.\.)$/ }).first().isVisible(), 'the cards have their buttons');
+    const wide = await p.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    assert.ok(wide <= 0, `no sideways scrolling (overflow ${wide}px)`);
+    await p.screenshot({ path: join(SHOTS, 'phone-accounting.png'), fullPage: true });
+  } finally { await p.context().close(); }
+});
+
+const RECEIPT_PNG = F.png(40, 30);
+await step('ACC-2-1 / ACC-2-2 / ACC-5-11..5-14: add an entry with a receipt: the entry and its receipt in one commit', async () => {
+  const p = await accPage('#accounting');
+  try {
+    await tile(p, 'Money out').waitFor();
+    await p.getByRole('button', { name: 'Add an entry' }).first().click();
+    const dlg = addDialog(p);
+    await dlg.waitFor();
+    assert.equal(await dlg.getByLabel('Money out', { exact: true }).isChecked(), true, 'money out by default');
+    assert.equal(await dlg.getByLabel('Date paid or invoiced').inputValue(), '2026-12-20', 'today by default');
+    // ACC-5-13: messages under the fields, and nothing is sent while one shows.
+    const before = gitLog.length;
+    await dlg.getByRole('button', { name: 'Save entry' }).click();
+    await dlg.getByRole('alert').filter({ hasText: 'Choose what kind of cost it is.' }).waitFor();
+    await dlg.getByRole('alert').filter({ hasText: 'Say in a few words what it was for.' }).waitFor();
+    await dlg.getByLabel('What was it for?').fill('Card 4111 1111 1111 1111');
+    await dlg.getByRole('button', { name: 'Save entry' }).click();
+    await dlg.getByRole('alert').filter({ hasText: 'This looks like a card or account number. Please leave it out.' }).waitFor();
+    assert.equal(gitLog.length, before, 'nothing was sent');
+    await fillEntry(dlg, { type: 'AI tools and subscriptions', what: 'Claude Pro', who: 'Anthropic', country: 'United States (US)', amount: '21,60', currency: 'USD',
+      dkk: '149', repeats: 'Every month', file: { name: 'receipt.png', mimeType: 'image/png', buffer: RECEIPT_PNG } });
+    assert.equal(await dlg.getByLabel('Danish VAT (moms) included').isVisible(), false, 'no Danish VAT for a US supplier');
+    await dlg.getByText(/^Saves: Money out · 149\.00 DKK · AI tools/).waitFor();
+    await dlg.getByText("Don't include anything that shows a full card or bank account number.").waitFor();
+    const head = refs.get('main'), commits0 = commitsSoFar();
+    await dlg.getByRole('button', { name: 'Save entry' }).click();
+    await p.getByText('Saved as L-0009: Claude Pro, 149.00 DKK.').waitFor({ timeout: 15000 });
+    // One commit: the receipt is made as a base64 blob first, then the tree holds it and the ledger.
+    assert.equal(commitsSoFar(), commits0 + 1, 'one commit');
+    const log = gitLog.slice(before);
+    const blobAt = log.findIndex(l => l[0] === 'blob' && l[1] === 'base64'), treeAt = log.findIndex(l => l[0] === 'tree');
+    assert.ok(blobAt >= 0 && blobAt < treeAt, `a base64 blob, then the tree: ${JSON.stringify(log.map(l => l.slice(0, 2)))}`);
+    const path = 'company/finance/receipts/2026/L-0009-claude-pro.png';
+    assert.deepEqual([...log[treeAt][1]].sort(), ['company/finance/ledger.csv', path].sort());
+    assert.equal(log.filter(l => l[0] === 'commit').length, 1);
+    const c = commits.get(refs.get('main'));
+    assert.deepEqual(c.parents, [head], 'on top of main');
+    assert.equal(c.message, 'finance: L-0009 expense 149.00 DKK, Claude Pro (CEO, Factory Control)');
+    const sha = trees.get(c.tree).get(path);
+    assert.ok(binBlobs.has(sha), 'the receipt is in the same commit');
+    assert.ok(binBlobs.get(sha).equals(RECEIPT_PNG), 'byte for byte');
+    assert.equal(log[blobAt][2], sha);
+    const ledger = blobs.get(trees.get(c.tree).get(FIN + 'ledger.csv'));
+    assert.ok(ledger.startsWith(F.LEDGER), 'the old rows are kept as they were');
+    assert.equal(ledger.slice(F.LEDGER.length), `L-0009,2026-12-20,expense,ai-tools,Claude Pro,Anthropic,US,21.60,USD,149.00,0.00,,monthly,${path},confirmed,ceo,\n`);
+    // The new row shows, marked New; its receipt opens from the API in a dialog.
+    const row = entryRow(p, '20 Dec 2026');
+    await row.getByText('New', { exact: true }).waitFor();
+    await row.getByText('View receipt').click();
+    const img = p.getByRole('dialog').getByRole('img', { name: 'Receipt for L-0009' });
+    await img.waitFor();
+    assert.match(await img.getAttribute('src'), /^blob:/);
+  } finally { await p.context().close(); }
+});
+
+await step('ACC-2-3 / ACC-5-14: when someone else changed the accounts, the entry gets the next id and nothing of theirs is lost', async () => {
+  const p = await accPage('#accounting');
+  try {
+    await tile(p, 'Money out').waitFor();
+    // (a) The finance agent adds a row after the screen read the ledger: L-0010.
+    someoneAdds('Bank fee A');
+    let commits0 = commitsSoFar();
+    await p.getByRole('button', { name: 'Add an entry' }).first().click();
+    let dlg = addDialog(p);
+    await fillEntry(dlg, { type: 'Software and apps', what: 'Backup tool', who: 'Example Backup', amount: '49' });
+    await dlg.getByRole('button', { name: 'Save entry' }).click();
+    await p.getByText('Saved as L-0011: Backup tool, 49.00 DKK.').waitFor({ timeout: 15000 });
+    let ledger = ledgerNow();
+    assert.match(ledger, /^L-0010,[^\n]*Bank fee A/m, 'their row is kept');
+    assert.match(ledger, /^L-0011,2026-12-20,expense,software,Backup tool,Example Backup,DK,49\.00,DKK,49\.00,0\.00,,none,,confirmed,ceo,$/m);
+    assert.equal(commitsSoFar(), commits0 + 1);
+    // (b) And again while the app saves: the first ref update is refused, so it re-reads, re-numbers and retries once.
+    race.left = 1; race.move = () => someoneAdds('Bank fee B'); // L-0012
+    commits0 = commitsSoFar();
+    await p.getByRole('button', { name: 'Add an entry' }).first().click();
+    dlg = addDialog(p);
+    await fillEntry(dlg, { type: 'Software and apps', what: 'Second backup', who: 'Example Backup', amount: '12,50' });
+    await dlg.getByRole('button', { name: 'Save entry' }).click();
+    await p.getByText('Saved as L-0013: Second backup, 12.50 DKK.').waitFor({ timeout: 15000 });
+    assert.equal(race.left, 0, 'the first try met someone else\'s commit');
+    ledger = ledgerNow();
+    assert.deepEqual([...ledger.matchAll(/^(L-\d{4}),/gm)].map(m => m[1]).slice(-5), ['L-0009', 'L-0010', 'L-0011', 'L-0012', 'L-0013']);
+    assert.match(ledger, /^L-0012,[^\n]*Bank fee B/m);
+    assert.match(ledger, /^L-0013,[^\n]*Second backup[^\n]*,12\.50,DKK,12\.50,/m);
+    assert.equal(commitsSoFar(), commits0 + 1, 'one commit of the app landed');
+    assert.equal(commits.get(refs.get('main')).message, 'finance: L-0013 expense 12.50 DKK, Second backup (CEO, Factory Control)');
+  } finally { race.left = 0; await p.context().close(); }
+});
+
+await step('ACC-2-3 / ACC-5-14: a second conflict keeps the form filled and says so', async () => {
+  const p = await accPage('#accounting');
+  try {
+    await tile(p, 'Money out').waitFor();
+    race.left = 2; race.move = () => someoneAdds('Bank fee C');
+    const commits0 = commitsSoFar();
+    await p.getByRole('button', { name: 'Add an entry' }).first().click();
+    const dlg = addDialog(p);
+    await fillEntry(dlg, { type: 'Software and apps', what: 'Third try', who: 'Example Backup', amount: '7' });
+    await dlg.getByRole('button', { name: 'Save entry' }).click();
+    await dlg.getByText('Someone else changed the accounts at the same time, so your entry was not saved. Your form is kept: press Save entry to try again.').waitFor({ timeout: 15000 });
+    assert.equal(race.left, 0, 'it tried twice');
+    assert.equal(await dlg.getByLabel('What was it for?').inputValue(), 'Third try', 'the form is kept');
+    assert.equal(commitsSoFar(), commits0, 'nothing of the app landed');
+    assert.doesNotMatch(ledgerNow(), /Third try/);
+  } finally { race.left = 0; await p.context().close(); }
+});
+
+await step('ACC-2-4 / ACC-5-15 / UX note 7: confirm an unconfirmed entry with a big photo: scaled to a 2000 px JPEG, one commit', async () => {
+  const p = await accPage('#accounting');
+  const big = F.png(2400, 1000); // about 7 MB
+  try {
+    await entryRow(p, 'Claude Pro, December').getByRole('button', { name: /^Confirm(…|\.\.\.)$/ }).click();
+    const dlg = p.getByRole('dialog').filter({ has: p.getByRole('heading', { name: 'Confirm L-0004' }) });
+    await dlg.waitFor();
+    await dlg.getByText('Recorded by the finance agent').waitFor();
+    await dlg.getByText('price page 2026-12-20, 1 USD = 6.9 DKK').waitFor();
+    const amount = dlg.getByLabel('Amount in DKK, as on your statement');
+    assert.match(await amount.inputValue(), /^138(\.00)?$/, 'prefilled');
+    await amount.fill('140,12');
+    await dlg.locator('input[type=file]:not([capture])').setInputFiles({ name: 'statement-photo.png', mimeType: 'image/png', buffer: big });
+    const before = gitLog.length, commits0 = commitsSoFar();
+    await dlg.getByRole('button', { name: 'Confirm entry' }).click();
+    await p.getByText('L-0004 confirmed.').waitFor({ timeout: 30000 });
+    assert.equal(commitsSoFar(), commits0 + 1, 'one commit');
+    const c = commits.get(refs.get('main'));
+    const path = 'company/finance/receipts/2026/L-0004-claude-pro-december.jpg';
+    const sha = trees.get(c.tree).get(path);
+    assert.ok(binBlobs.has(sha), `the photo is in the commit as ${path}`);
+    assert.ok(gitLog.slice(before).some(l => l[0] === 'blob' && l[1] === 'base64' && l[2] === sha));
+    const size = F.jpegSize(binBlobs.get(sha));
+    assert.ok(size, 'a JPEG');
+    assert.ok(Math.max(size.width, size.height) <= 2000, `at most 2000 px (${size.width}×${size.height})`);
+    assert.ok(Math.abs(size.width / size.height - 2.4) < 0.05, `the same shape (${size.width}×${size.height})`);
+    assert.ok(binBlobs.get(sha).length < big.length / 2, 'and much smaller');
+    const line = ledgerNow().split('\n').find(l => l.startsWith('L-0004,'));
+    assert.match(line, /^L-0004,2026-12-03,expense,ai-tools,"Claude Pro, December",Anthropic,US,20\.00,USD,140\.12,0\.00,,monthly,company\/finance\/receipts\/2026\/L-0004-claude-pro-december\.jpg,confirmed,finance-controller,"price page 2026-12-20, 1 USD = 6\.9 DKK[^"]*confirmed by the CEO 2026-12-20[^"]*"$/);
+  } finally { await p.context().close(); }
+});
+
+await step('UX note 4: "Confirm all" confirms the same cost of one supplier in one commit, after showing what it changes', async () => {
+  const p = await accPage('#accounting');
+  try {
+    await tile(p, 'To confirm').waitFor();
+    // Left unconfirmed: Anthropic's L-0002 and L-0003 (138.00 each), and the bank fees.
+    await p.getByRole('button', { name: /^Confirm all 2\b/ }).click();
+    const dlg = p.getByRole('dialog').filter({ hasText: 'L-0003' });
+    await dlg.waitFor();
+    const text = await textOf(dlg);
+    assert.match(text, /L-0002/); assert.match(text, /Anthropic/); assert.match(text, /138\.00 DKK/);
+    const commits0 = commitsSoFar();
+    await dlg.getByRole('button', { name: /^Confirm all 2\b/ }).click();
+    await until(() => commitsSoFar() > commits0, 'the commit', 15000);
+    await p.waitForTimeout(300);
+    assert.equal(commitsSoFar(), commits0 + 1, 'one commit');
+    const ledger = ledgerNow();
+    for (const id of ['L-0002', 'L-0003']) {
+      assert.match(ledger, new RegExp(`^${id},[^\\n]*,USD,138\\.00,0\\.00,,monthly,,confirmed,finance-controller,"price page 2026-12-20, 1 USD = 6\\.9 DKK[^"]*confirmed by the CEO 2026-12-20[^"]*"$`, 'm'), id);
+    }
+    assert.match(ledger, /^L-0010,[^\n]*,estimate,finance-controller,/m, 'the other costs are untouched');
+  } finally { await p.context().close(); }
+});
+
+await step('ACC-4-2: no figures are kept in localStorage or the offline cache', async () => {
+  const p = await accPage('#accounting');
+  try {
+    await tile(p, 'Money out').waitFor();
+    const stored = await p.evaluate(() => JSON.stringify(Object.entries(localStorage)));
+    for (const s of ['138.00', '598.90', 'Anthropic', 'L-0004', 'ledger', 'Backup tool']) assert.ok(!stored.includes(s), `localStorage holds no "${s}"`);
+    const cached = await p.evaluate(async () => { const out = []; for (const k of await caches.keys()) for (const r of await (await caches.open(k)).keys()) out.push(r.url); return out; });
+    assert.deepEqual(cached.filter(u => !u.startsWith(location.origin)), [], 'only the app\'s own files are cached');
+  } finally { await p.context().close(); }
+});
+
 // ---------- Navigation (TH-2-11..2-14) ----------
 await step('QQ-R2-4: a question the team went ahead on by assumption is open, marked "Assumed — please confirm"', async () => {
   // Recipe Planner gets one blocking question and one the team answered by assumption (a real shape: the default was shown
@@ -1822,7 +2290,7 @@ await step('QQ-R2-4: a question the team went ahead on by assumption is open, ma
   }
 });
 
-await step('TH-2-13: from 900px all nine sections show in one row, with no More', async () => {
+await step('TH-2-13 / ACC-5-3: from 900px all ten sections show in one row, with no More', async () => {
   const wide = await newPage({ viewport: { width: 900, height: 800 } });
   try {
     await wide.goto(URL0);
@@ -1831,7 +2299,7 @@ await step('TH-2-13: from 900px all nine sections show in one row, with no More'
     await wide.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
     const tabs = await wide.evaluate(() => [...document.querySelectorAll('#tabs a, #tabs button')].filter(n => !n.closest('#more-menu') && n.checkVisibility())
       .map(n => /^[A-Za-z]+/.exec(n.textContent.trim())[0]));
-    assert.deepEqual(tabs, ['Overview', 'Questions', 'Projects', 'Team', 'Quality', 'KPIs', 'Organisation', 'Workflows', 'Settings']);
+    assert.deepEqual(tabs, ['Overview', 'Questions', 'Projects', 'Team', 'Quality', 'KPIs', 'Accounting', 'Organisation', 'Workflows', 'Settings']);
     const over = await wide.evaluate(() => { const t = document.getElementById('tabs'); return t.scrollWidth - t.clientWidth; });
     assert.ok(over <= 0, `the tab row fits at 900px (overflow ${over}px)`);
     const tops = await wide.evaluate(() => new Set([...document.querySelectorAll('#tabs a')].filter(n => !n.closest('#more-menu')).filter(n => n.checkVisibility()).map(n => Math.round(n.getBoundingClientRect().top))).size);
@@ -1873,8 +2341,8 @@ await step('TH-2-12 / TH-2-14 / QS-3-1: on a phone, five equal tabs and a More m
     await more.click();
     assert.equal(await isOpen(), true, 'More opens the menu');
     const links = menu.getByRole('link');
-    assert.equal(await links.count(), 5);
-    const help = { Quality: 'Tests done and problems found', KPIs: 'Speed, cost and savings', Organisation: 'Departments and agents, on or off',
+    assert.equal(await links.count(), 6);
+    const help = { Quality: 'Tests done and problems found', KPIs: 'Speed, cost and savings', Accounting: 'Money in and out, tax', Organisation: 'Departments and agents, on or off',
       Workflows: 'Who does what, and when', Settings: 'GitHub connection' };
     for (const [name, line] of Object.entries(help)) {
       const l = menu.getByRole('link', { name: new RegExp(`^${name}\\b`) });
