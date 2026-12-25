@@ -62,6 +62,12 @@ export class GitHub {
     return this.blobCache.get(sha);
   }
 
+  // A blob's bytes (a receipt photo or PDF), not cached: figures and receipts are read fresh each time.
+  async blobBytes(sha) {
+    const b = await this.get(`/git/blobs/${sha}`);
+    return Uint8Array.from(atob(String(b.content || '').replace(/\s/g, '')), c => c.charCodeAt(0));
+  }
+
   async file(path, ref = 'main') {
     const f = await this.get(`/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`);
     return { text: fromBase64(f.content), sha: f.sha };
@@ -72,16 +78,24 @@ export class GitHub {
   createBranch(name, sha) { return this.post('/git/refs', { ref: `refs/heads/${name}`, sha }); }
 
   // Commit several files at once. files: { path: text, otherPath: null (delete) }.
-  async commit(branch, files, message) {
-    const parent = await this.headSha(branch);
+  // parent: the commit the change was made from (default: the branch's head now). When the branch has moved on since,
+  // the ref update is refused and the error says conflict: true, so the caller can read again and retry.
+  async commit(branch, files, message, { parent: from } = {}) {
+    const parent = from || await this.headSha(branch);
     const parentCommit = await this.get(`/git/commits/${parent}`);
-    const tree = await this.post('/git/trees', {
-      base_tree: parentCommit.tree.sha,
-      tree: Object.entries(files).map(([path, content]) =>
-        content === null ? { path, mode: '100644', type: 'blob', sha: null } : { path, mode: '100644', type: 'blob', content })
-    });
+    // A binary file ({ base64 }, e.g. a receipt) is made as a blob first and goes in the tree by its sha.
+    const items = [];
+    for (const [path, content] of Object.entries(files)) {
+      if (content === null) items.push({ path, mode: '100644', type: 'blob', sha: null });
+      else if (typeof content === 'object' && typeof content.base64 === 'string') {
+        const blob = await this.post('/git/blobs', { content: content.base64, encoding: 'base64' });
+        items.push({ path, mode: '100644', type: 'blob', sha: blob.sha });
+      } else items.push({ path, mode: '100644', type: 'blob', content });
+    }
+    const tree = await this.post('/git/trees', { base_tree: parentCommit.tree.sha, tree: items });
     const commit = await this.post('/git/commits', { message, tree: tree.sha, parents: [parent] });
-    await this.patch(`/git/refs/heads/${encodeURIComponent(branch)}`, { sha: commit.sha });
+    try { await this.patch(`/git/refs/heads/${encodeURIComponent(branch)}`, { sha: commit.sha }); }
+    catch (e) { if (e instanceof GitHubError && (e.status === 409 || e.status === 422)) e.conflict = true; throw e; }
     return commit;
   }
 

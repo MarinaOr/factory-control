@@ -8,6 +8,8 @@ import {
   parseQuestions, parseDecisions, questionBoard
 } from './model.js';
 import { parseReport, qualitySummary, ownerIds, FINDING_CATEGORIES } from './quality.js';
+import { parseLedger, parseSubscriptions, currentPlans, planChanges, parseTaxRules, summarise as summariseMoney, taxView, formatDkk, formatMoney, parseAmount,
+  validateEntry, addEntry, confirmEntries, confirmGroups, isRealDate, addDays, addMonths, monthText, rangeText, windowMonths, receiptType, TYPE_IDS } from './accounting.js';
 import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from './modes.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
@@ -73,7 +75,7 @@ const state = {
   cfg: loadCfg(), gh: null, data: null, loading: null,
   org: null, orgDirty: false, newFiles: {}, orgAsks: [], activity: new Map(), boardFilter: 'all', boardNext: false, typeFilter: 'all',
   wf: null, wfDirty: false, wfSel: 'product', wfEdit: false, wfAgent: 'developer', wfErrors: [],
-  kpi: null, kpiPeriod: '30', quality: null, qlProduct: '', qlType: '', qlSev: '', qlStatus: '', qSearch: '', qShowAll: false
+  kpi: null, kpiPeriod: '30', acc: null, accF: null, accBy: 'type', accNew: null, quality: null, qlProduct: '', qlType: '', qlSev: '', qlStatus: '', qSearch: '', qShowAll: false
 };
 
 function loadCfg() { try { return JSON.parse(localStorage.getItem(CFG_KEY)) || {}; } catch { return {}; } }
@@ -251,7 +253,7 @@ function viewOverview() {
       el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : 'Nothing is waiting for you'),
       ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')])),
     portfolio(),
-    el('section', { class: 'section duo' }, performanceCard(), qualityCard()),
+    el('section', { class: 'section duo' }, performanceCard(), qualityCard(), moneyCard()),
     el('p', { class: 'muted', style: 'margin-top:32px;max-width:62ch' }, s.meaning, ' Includes products still on their branches.'),
     el('div', { class: 'kpis' },
       [[d.org.departments.length, 'departments'], [active === agents.length ? agents.length : `${active}/${agents.length}`, 'agents active'],
@@ -1910,6 +1912,741 @@ function qualityCard() {
   return card;
 }
 
+// ---------- Accounting: money in and out, plans, tax (company/finance/ in Factory) ----------
+// Read when the screen opens or in the background after the Overview, through the tree and blobs (files over 1 MB work),
+// and kept in memory only: no figure goes to localStorage or the offline cache. Refresh reads it again.
+const FIN = 'company/finance/';
+const ACC_PERIODS = [['this-month', 'This month'], ['last-3-months', 'Last 3 months'], ['this-year', 'This year'], ['last-year', 'Last year'], ['all-time', 'All time']];
+const COUNTRIES = [['DK', 'Denmark (DK)'], ['US', 'United States (US)'], ['IE', 'Ireland (IE)'], ['DE', 'Germany (DE)'], ['NL', 'Netherlands (NL)'],
+  ['SE', 'Sweden (SE)'], ['GB', 'United Kingdom (GB)']];
+const FORM_CURRENCIES = ['DKK', 'USD', 'EUR', 'GBP', 'SEK'];
+const TAX_STATUS_LINE = { 'not-registered': 'Not registered yet: no VAT or business tax set up.', 'sole-trader': 'Registered as a sole trader.', aps: 'Registered as an ApS (a company).' };
+const NOT_SET_UP = "Accounting isn't set up in your Factory repository yet. It comes with the pull request that adds the accounts. Merge it, then press Refresh.";
+const WRONG_HEADER = "The ledger's columns are not the expected ones";
+
+async function readFinance(gh, ref = 'main') {
+  const tree = await gh.tree(ref);
+  const files = new Map((tree.tree || []).filter(t => t.type === 'blob' && t.path.startsWith(FIN)).map(t => [t.path, t.sha]));
+  const text = name => (files.has(FIN + name) ? gh.blob(files.get(FIN + name)) : Promise.resolve(null));
+  const [ledger, subs, cats, tax] = await Promise.all(['ledger.csv', 'subscriptions.csv', 'categories.json', 'tax-rules.json'].map(text));
+  return { files, ledger, subs, cats, tax };
+}
+function typesOf(catsText) {
+  try { const c = JSON.parse(catsText || '').categories; if (Array.isArray(c) && c.length) return c.filter(x => x && x.id && x.kind && x.label); } catch { /* the fixed list */ }
+  return Object.entries(TYPE_IDS).flatMap(([kind, ids]) => ids.map(id => ({ id, kind, label: capital(id.replace(/-/g, ' ')) })));
+}
+function accountingOf(raw) {
+  if (raw.ledger === null) return { notSetUp: true };
+  const types = typesOf(raw.cats);
+  const { entries, problems } = parseLedger(raw.ledger, types);
+  const periods = parseSubscriptions(raw.subs || '');
+  const tax = raw.tax === null ? null : parseTaxRules(raw.tax);
+  return { notSetUp: false, types, entries, problems, wrongHeader: problems.length === 1 && problems[0].reason === WRONG_HEADER, periods, tax, files: raw.files };
+}
+function loadAccounting() {
+  const d = state.data;
+  if (state.acc?.data === d) return state.acc.promise;
+  const promise = readFinance(state.gh).then(accountingOf);
+  state.acc = { data: d, promise, value: null };
+  const mine = state.acc;
+  promise.then(v => { mine.value = v; }, () => { if (state.acc === mine) state.acc = null; }); // a failed read is tried again
+  return promise;
+}
+const dropAccounting = () => { state.acc = null; };
+
+// The period's dates: { from, to } (null = all time).
+function periodRange(key, now) {
+  const y = Number(now.slice(0, 4)), month1 = `${now.slice(0, 7)}-01`;
+  if (key === 'this-month') return { from: month1, to: now };
+  if (key === 'last-3-months') return { from: addMonths(month1, -2), to: now };
+  if (key === 'last-year') return { from: `${y - 1}-01-01`, to: `${y - 1}-12-31` };
+  if (key === 'all-time') return { from: null, to: null };
+  return { from: `${y}-01-01`, to: now };
+}
+const accProduct = slug => (slug ? productName(slug) : 'Company');
+const typeLabel = (v, id) => v.types.find(t => t.id === id)?.label || id;
+const signed = e => (e.kind === 'income' ? `+${formatDkk(e.amount_dkk)}` : formatDkk(-e.amount_dkk));
+const plainCents = c => `${Math.floor(c / 100)}.${String(c % 100).padStart(2, '0')}`;
+const aboutDkk = c => `≈ ${formatDkk(Math.round(c / 100) * 100, { tile: true })}`;
+const domainOf = url => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return url; } };
+const sourceLinks = list => (list || []).filter(s => /^https:\/\//.test(s)).map(s => el('a', { href: s, target: '_blank', rel: 'noopener' }, `${domainOf(s)} ↗`));
+
+function financeAskDialog(heading, prefill) {
+  const text = el('textarea', { id: 'acc-ask', style: 'min-height:140px' });
+  text.value = prefill;
+  openDialog(close => [
+    el('h2', {}, heading),
+    el('p', { class: 'muted small' }, 'The Chief of Staff gets this as a command and asks the finance agent or the tax advisor. They change the files in a pull request for you to merge; questions come back in the conversation.'),
+    el('label', {}, 'Your message', text),
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
+      el('button', { type: 'button', onclick: async e => {
+        const t = text.value.trim();
+        if (!t) { toast('Write your message first.', true); return; }
+        const issue = await sendCommand(`[factory] ${t.split('\n')[0].slice(0, 70)}`, t, e.currentTarget);
+        if (issue) { close(); location.hash = `#thread-${issue.number}`; }
+      } }, 'Send'))
+  ]);
+  text.focus(); text.setSelectionRange(text.value.length, text.value.length);
+}
+const askFinance = () => financeAskDialog('Ask the finance agent', '/finance record: ');
+const notRight = e => financeAskDialog(`Entry ${e.id} is not right`, `Entry ${e.id} (${e.description}) is not right: `);
+
+// Saving: read the ledger at main's head, change it, and commit on exactly that head. If someone else committed in
+// between, the ref update is refused: read again, re-number, and try once more.
+async function saveLedger(make, onRetry) {
+  const gh = state.gh;
+  for (let attempt = 1; ; attempt++) {
+    const head = await gh.headSha('main');
+    const tree = await gh.tree(head);
+    const file = (tree.tree || []).find(t => t.path === `${FIN}ledger.csv`);
+    if (!file) throw new Error(NOT_SET_UP);
+    const { files, message, result } = make(await gh.blob(file.sha));
+    try { await gh.commit('main', files, message, { parent: head }); return result; }
+    catch (e) { if (e.conflict && attempt === 1) { onRetry(); continue; } throw e; }
+  }
+}
+function saveError(e, what) {
+  if (e?.conflict) return `Someone else changed the accounts at the same time, so your ${what} was not saved. Your form is kept: press ${what === 'entry' ? 'Save entry' : 'Confirm entry'} to try again.`;
+  if (e instanceof TypeError || (typeof navigator !== 'undefined' && navigator.onLine === false)) return `Couldn't reach GitHub. Nothing was saved. Check your connection and press ${what === 'entry' ? 'Save entry' : 'Confirm entry'} again.`;
+  if (e instanceof GitHubError && e.status === 403) return "GitHub refused: the token can't write. Check it in Settings.";
+  return errText(e);
+}
+async function base64Of(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+// UX note 7: photos over 3 MB become a JPEG of at most 2000 px, so the private repository stays small.
+async function prepareReceipt(file) {
+  if (/^image\/(jpeg|png|webp)$/.test(file.type) && file.size > 3 * 1024 * 1024 && typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(file);
+      const k = Math.min(1, 2000 / Math.max(bmp.width, bmp.height)), w = Math.round(bmp.width * k), h = Math.round(bmp.height * k);
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      c.getContext('2d').drawImage(bmp, 0, 0, w, h); bmp.close?.();
+      const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+      if (blob) return { blob, name: `${file.name.replace(/\.[^.]*$/, '') || 'receipt'}.jpg`, type: 'image/jpeg', size: blob.size, scaled: true };
+    } catch { /* keep the original */ }
+  }
+  return { blob: file, name: file.name, type: file.type, size: file.size };
+}
+const sizeText = n => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+// ACC-5-12: the receipt picker. onChange(prepared | null).
+function receiptPicker(onChange) {
+  let urls = [];
+  const coarse = typeof matchMedia === 'function' && matchMedia('(pointer:coarse)').matches;
+  const choose = el('input', { type: 'file', accept: 'image/*,application/pdf', class: 'sr', tabindex: '-1', 'aria-hidden': 'true' });
+  const photo = el('input', { type: 'file', accept: 'image/*', capture: 'environment', class: 'sr', tabindex: '-1', 'aria-hidden': 'true' });
+  const preview = el('div', { class: 'receiptpick', hidden: true });
+  const error = el('p', { class: 'bad small', role: 'alert', hidden: true });
+  let pending = Promise.resolve();
+  const set = input => { pending = pick(input); return pending; };
+  const pick = async input => {
+    const f = input.files?.[0]; input.value = '';
+    if (!f) return;
+    const prepared = await prepareReceipt(f);
+    const url = URL.createObjectURL(prepared.blob); urls.push(url);
+    preview.replaceChildren(
+      /^image\//.test(prepared.type) && prepared.type !== 'image/heic' ? el('img', { src: url, alt: '', class: 'thumb' }) : el('span', { class: 'pill quiet' }, /pdf/.test(prepared.type) ? 'PDF' : 'File'),
+      el('span', { class: 'small' }, `${prepared.name} · ${sizeText(prepared.size)}${prepared.scaled ? ' (made smaller)' : ''}`),
+      el('button', { type: 'button', class: 'linkish small', onclick: () => { preview.hidden = true; preview.replaceChildren(); onChange(null); } }, 'Remove'));
+    preview.hidden = false;
+    onChange(prepared);
+  };
+  choose.addEventListener('change', () => set(choose));
+  photo.addEventListener('change', () => set(photo));
+  const node = el('div', { class: 'field' },
+    el('span', { class: 'flabel' }, 'Receipt or invoice (optional)'),
+    el('div', { class: 'row' },
+      coarse ? el('button', { type: 'button', class: 'ghost small', onclick: () => photo.click() }, 'Take a photo') : null,
+      el('button', { type: 'button', class: 'ghost small', onclick: () => choose.click() }, 'Choose a file'), choose, photo),
+    preview, error,
+    el('p', { class: 'help' }, "Don't include anything that shows a full card or bank account number."));
+  return { node, error, ready: () => pending, revoke: () => { for (const u of urls) URL.revokeObjectURL(u); urls = []; } };
+}
+
+// A form field: its label, the control, a help line and the place for its message (role=alert under the field).
+function accField(label, control, help) {
+  const msg = el('p', { class: 'bad small fieldmsg', role: 'alert', hidden: true });
+  const node = el('div', { class: 'field' }, el('label', { for: control.id }, label), control, help ? el('p', { class: 'help' }, help) : null, msg);
+  return { node, msg, control };
+}
+function showErrors(fields, errors, focus) {
+  let first = null;
+  for (const [key, f] of Object.entries(fields)) {
+    const m = errors[key];
+    f.msg.textContent = m || ''; f.msg.hidden = !m;
+    if (f.control) { if (m) f.control.setAttribute('aria-invalid', 'true'); else f.control.removeAttribute('aria-invalid'); }
+    if (m && !first) first = f;
+  }
+  if (focus && first) (first.control || first.focus)?.focus();
+  return !first;
+}
+const radioChips = (name, options, value, onChange) => el('div', { class: 'radiochips' }, options.map(([v, text]) => {
+  const input = el('input', { type: 'radio', name, value: v, checked: v === value, onchange: () => onChange(v) });
+  return el('label', { class: 'check chipradio' }, input, text);
+}));
+function guardDialog(isDirty, cleanup) {
+  const dlg = $('dialog');
+  const onCancel = e => { if (isDirty() && !window.confirm('Discard this entry?')) e.preventDefault(); };
+  dlg.addEventListener('cancel', onCancel);
+  dlg.classList.add('sheet');
+  dlg.addEventListener('close', () => { dlg.removeEventListener('cancel', onCancel); dlg.classList.remove('sheet'); cleanup?.(); }, { once: true });
+}
+const noEnter = e => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.preventDefault(); };
+function offlineState(button, line) {
+  const set = () => { const off = navigator.onLine === false; button.disabled = off; line.hidden = !off; };
+  set();
+  window.addEventListener('online', set); window.addEventListener('offline', set);
+  $('dialog').addEventListener('close', () => { window.removeEventListener('online', set); window.removeEventListener('offline', set); }, { once: true });
+}
+
+// ACC-5-11..5-14: add an entry.
+async function addEntryDialog() {
+  let v;
+  try { v = await loadAccounting(); } catch (e) { toast(errText(e), true); return; }
+  if (v.notSetUp) { toast(NOT_SET_UP, true); return; }
+  const now = today();
+  let kind = 'expense', recurring = 'none', receipt = null, tried = false;
+  const ctl = (tag, attrs, kids) => el(tag, attrs, kids);
+  const date = ctl('input', { id: 'ae-date', type: 'date', max: now, value: now });
+  const category = ctl('select', { id: 'ae-type' });
+  const description = ctl('input', { id: 'ae-what', maxlength: '80', placeholder: 'e.g. Claude Pro, December', autocomplete: 'off' });
+  const supplier = ctl('input', { id: 'ae-who', autocomplete: 'off' });
+  const country = ctl('select', { id: 'ae-country' }, [...COUNTRIES.map(([c, t]) => el('option', { value: c }, t)), el('option', { value: '' }, 'Other…')]);
+  const countryOther = ctl('input', { id: 'ae-country-other', maxlength: '2', placeholder: 'e.g. FR', autocomplete: 'off' });
+  const amount = ctl('input', { id: 'ae-amount', inputmode: 'decimal', autocomplete: 'off' });
+  const currency = ctl('select', { id: 'ae-currency' }, FORM_CURRENCIES.map(c => el('option', { value: c }, c)));
+  const dkk = ctl('input', { id: 'ae-dkk', inputmode: 'decimal', autocomplete: 'off' });
+  const vat = ctl('input', { id: 'ae-vat', inputmode: 'decimal', value: '0.00', autocomplete: 'off' });
+  const product = ctl('select', { id: 'ae-product' }, [el('option', { value: '' }, 'Company (no product)'), ...state.data.products.map(p => el('option', { value: p.slug }, p.name))]);
+  const note = ctl('textarea', { id: 'ae-note', placeholder: 'e.g. the price went up this month', style: 'min-height:80px' });
+  const f = {
+    date: accField('Date paid or invoiced', date), category: accField('Type', category), description: accField('What was it for?', description),
+    supplier: accField('Who did you pay?', supplier), supplier_country: accField('Their country', country, 'Matters for VAT later.'),
+    amount: accField('Amount', amount), currency: accField('Currency', currency),
+    amount_dkk: accField('Amount in DKK, as on your bank or card statement', dkk, 'Use the statement so the totals are exact.'),
+    vat_dkk: accField('Danish VAT (moms) included', vat), product: accField('For which product?', product), note: accField('Note (optional)', note)
+  };
+  const otherBox = accField('Country code (2 letters)', countryOther);
+  otherBox.node.hidden = true;
+  const vatFill = el('button', { type: 'button', class: 'linkish small', onclick: () => {
+    const a = parseAmount(currency.value === 'DKK' ? amount.value : dkk.value);
+    if (!a.error) { vat.value = plainCents(Math.round(a.cents * 0.2)); update(); }
+  } }, 'It included 25% moms');
+  f.vat_dkk.node.insertBefore(vatFill, f.vat_dkk.msg);
+  const noVat = el('p', { class: 'help' }, "Foreign suppliers don't charge Danish VAT.");
+  const picker = receiptPicker(r => { receipt = r; update(); });
+  const fields = { ...f, receipt: { msg: picker.error, control: null } };
+  const summary = el('p', { class: 'muted small' });
+  const status = el('p', { class: 'small', role: 'status' });
+  const alert = el('div', { class: 'item blocks', role: 'alert', hidden: true });
+  const offline = el('p', { class: 'small warntext', hidden: true }, "You're offline. You can save when you're back online.");
+  const save = el('button', { type: 'button' }, 'Save entry');
+  const fillTypes = () => {
+    const keep = category.value;
+    category.replaceChildren(el('option', { value: '' }, 'Choose a type'), ...v.types.filter(t => t.kind === kind).map(t => el('option', { value: t.id }, t.label)));
+    category.value = v.types.some(t => t.kind === kind && t.id === keep) ? keep : '';
+    f.supplier.node.querySelector('label').textContent = kind === 'income' ? 'Who paid you?' : 'Who did you pay?';
+  };
+  const form = () => ({ kind, date: date.value, category: category.value, description: description.value, supplier: supplier.value,
+    supplier_country: country.value || countryOther.value, amount: amount.value, currency: currency.value, amount_dkk: currency.value === 'DKK' ? '' : dkk.value,
+    vat_dkk: vat.value, product: product.value, recurring, note: note.value, receipt: receipt && { name: receipt.name, type: receipt.type, size: receipt.size } });
+  function update() {
+    otherBox.node.hidden = country.value !== '';
+    f.amount_dkk.node.hidden = currency.value === 'DKK';
+    const dk = (country.value || countryOther.value.toUpperCase()) === 'DK';
+    f.vat_dkk.node.hidden = !dk; noVat.hidden = dk;
+    const a = parseAmount(currency.value === 'DKK' ? amount.value : dkk.value);
+    const t = v.types.find(x => x.id === category.value);
+    summary.textContent = `Saves: ${kind === 'income' ? 'Money in' : 'Money out'} · ${a.error ? '—' : `${a.value} DKK`} · ${t ? t.label : 'no type yet'} · ${dayText(date.value) || '—'}`;
+    if (tried) showErrors(fields, validateEntry(form(), { today: now, categories: v.types }).errors, false);
+  }
+  const kindChips = radioChips('ae-kind', [['expense', 'Money out'], ['income', 'Money in']], kind, x => { kind = x; fillTypes(); update(); });
+  const repeatChips = radioChips('ae-repeats', [['none', 'Once'], ['monthly', 'Every month'], ['yearly', 'Every year']], recurring, x => { recurring = x; update(); });
+  fillTypes();
+  const body = el('fieldset', { class: 'plainset', onkeydown: noEnter, oninput: update, onchange: update },
+    el('fieldset', { class: 'pick' }, el('legend', {}, 'Money out or money in?'), kindChips),
+    f.date.node, f.category.node, f.description.node, f.supplier.node, f.supplier_country.node, otherBox.node,
+    el('div', { class: 'row amountrow' }, f.amount.node, f.currency.node), f.amount_dkk.node, f.vat_dkk.node, noVat, f.product.node,
+    el('fieldset', { class: 'pick' }, el('legend', {}, 'Repeats'), repeatChips, el('p', { class: 'help' }, 'Only to show your monthly costs. Each payment is still its own entry.')),
+    picker.node, f.note.node);
+  const dirty = () => Boolean(description.value || supplier.value || amount.value || note.value || receipt);
+  openDialog(close => [
+    el('h2', {}, 'Add an entry'), alert, body, summary, status, offline,
+    el('p', { class: 'help' }, 'The entry and its receipt are saved together, never one without the other.'),
+    el('div', { class: 'row end sticky' },
+      el('button', { class: 'ghost', type: 'button', onclick: () => { if (!dirty() || window.confirm('Discard this entry?')) close(); } }, 'Cancel'), save)
+  ]);
+  guardDialog(dirty, picker.revoke);
+  offlineState(save, offline);
+  update();
+  save.addEventListener('click', async () => {
+    tried = true;
+    await picker.ready();
+    const { errors, row } = validateEntry(form(), { today: now, categories: v.types });
+    if (!showErrors(fields, errors, true) || !row) return;
+    alert.hidden = true; body.disabled = true; save.disabled = true; save.textContent = 'Saving…';
+    status.textContent = receipt ? 'Saving the entry to your Factory repository with its receipt…' : 'Saving the entry to your Factory repository…';
+    try {
+      const b64 = receipt ? await base64Of(receipt.blob) : null;
+      const added = await saveLedger(text => {
+        const r = addEntry(text, row, { receipt: receipt && { name: receipt.name, type: receipt.type } });
+        const files = { [`${FIN}ledger.csv`]: r.text };
+        if (r.receiptPath) files[r.receiptPath] = { base64: b64 };
+        return { files, message: r.message, result: r };
+      }, () => { status.textContent = 'Someone else changed the accounts at the same moment. Trying again…'; });
+      $('dialog').close();
+      toast(`Saved as ${added.id}: ${row.description}, ${row.amount_dkk} DKK.`);
+      state.accNew = added.id; dropAccounting();
+      if ((location.hash.slice(1) || '').startsWith('accounting')) route();
+    } catch (e) {
+      alert.textContent = saveError(e, 'entry'); alert.hidden = false; status.textContent = '';
+      body.disabled = false; save.disabled = navigator.onLine === false; save.textContent = 'Save entry';
+      alert.scrollIntoView?.({ block: 'nearest' });
+    }
+  });
+}
+
+// ACC-5-15: confirm an entry the finance agent recorded.
+function confirmDialog(v, e) {
+  const now = today();
+  let receipt = null;
+  const date = el('input', { id: 'ce-date', type: 'date', max: now, value: e.date });
+  const dkk = el('input', { id: 'ce-dkk', inputmode: 'decimal', value: plainCents(e.amount_dkk), autocomplete: 'off' });
+  const vat = el('input', { id: 'ce-vat', inputmode: 'decimal', value: plainCents(e.vat_dkk), autocomplete: 'off' });
+  const f = { date: accField('Date paid or invoiced', date), amount_dkk: accField('Amount in DKK, as on your statement', dkk, 'Change it if your statement says something else.'),
+    vat_dkk: accField('Danish VAT (moms) included', vat) };
+  f.vat_dkk.node.hidden = e.supplier_country !== 'DK';
+  const picker = receiptPicker(r => { receipt = r; });
+  const fields = { ...f, receipt: { msg: picker.error, control: null } };
+  const status = el('p', { class: 'small', role: 'status' });
+  const alert = el('div', { class: 'item blocks', role: 'alert', hidden: true });
+  const offline = el('p', { class: 'small warntext', hidden: true }, "You're offline. You can save when you're back online.");
+  const save = el('button', { type: 'button' }, 'Confirm entry');
+  const who = e.source === 'finance-controller' ? 'Recorded by the finance agent' : e.source.startsWith('import:') ? `Imported from ${e.source.slice(7)}` : 'Recorded by you';
+  const body = el('fieldset', { class: 'plainset', onkeydown: noEnter }, f.date.node, f.amount_dkk.node, f.vat_dkk.node, picker.node);
+  const validate = () => {
+    const errors = {};
+    if (!isRealDate(date.value) || date.value > now) errors.date = "Use the date you paid or were invoiced. It can't be in the future.";
+    const a = parseAmount(dkk.value);
+    if (a.error) errors.amount_dkk = a.error;
+    let t = { value: plainCents(e.vat_dkk), cents: e.vat_dkk };
+    if (!f.vat_dkk.node.hidden && vat.value.trim() !== '') { t = parseAmount(vat.value, { allowZero: true }); if (t.error) errors.vat_dkk = t.error; }
+    if (!a.error && !t.error && t.cents > a.cents) errors.vat_dkk = "The VAT can't be more than the amount.";
+    if (receipt) {
+      const r = validateEntry({ receipt: { name: receipt.name, type: receipt.type, size: receipt.size } }, { today: now }).errors.receipt;
+      if (r) errors.receipt = r;
+    }
+    return { errors, change: { id: e.id, date: date.value, amount_dkk: a.value, vat_dkk: t.value, receipt: receipt && { name: receipt.name, type: receipt.type } } };
+  };
+  openDialog(close => [
+    el('h2', {}, `Confirm ${e.id}`), alert,
+    el('div', { class: 'card note' },
+      el('p', {}, el('b', {}, e.description)),
+      el('p', { class: 'small' }, `${e.supplier} · ${typeLabel(v, e.category)} · ${accProduct(e.product)}`),
+      el('p', { class: 'small' }, who),
+      e.note ? el('p', { class: 'muted small' }, e.note) : null),
+    body, status, offline,
+    el('div', { class: 'row spread sticky' },
+      el('button', { class: 'ghost', type: 'button', onclick: () => { close(); notRight(e); } }, 'Not right…'),
+      el('div', { class: 'row' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'), save))
+  ]);
+  guardDialog(() => false, picker.revoke);
+  offlineState(save, offline);
+  save.addEventListener('click', async () => {
+    await picker.ready();
+    const { errors, change } = validate();
+    if (!showErrors(fields, errors, true)) return;
+    alert.hidden = true; body.disabled = true; save.disabled = true; save.textContent = 'Saving…';
+    status.textContent = receipt ? 'Saving to your Factory repository with the receipt…' : 'Saving to your Factory repository…';
+    try {
+      const b64 = receipt ? await base64Of(receipt.blob) : null;
+      await saveLedger(text => {
+        const r = confirmEntries(text, [change], { today: now });
+        const files = { [`${FIN}ledger.csv`]: r.text };
+        if (r.receiptPaths[e.id]) files[r.receiptPaths[e.id]] = { base64: b64 };
+        return { files, message: r.message, result: r };
+      }, () => { status.textContent = 'Someone else changed the accounts at the same moment. Trying again…'; });
+      $('dialog').close();
+      toast(`${e.id} confirmed.`);
+      dropAccounting();
+      if ((location.hash.slice(1) || '').startsWith('accounting')) route();
+    } catch (err) {
+      alert.textContent = saveError(err, 'confirmation').replace('press Confirmation', 'press Confirm entry'); alert.hidden = false; status.textContent = '';
+      body.disabled = false; save.disabled = navigator.onLine === false; save.textContent = 'Confirm entry';
+    }
+  });
+}
+
+// UX note 4: confirm all the same cost of one supplier, as recorded, after showing what changes.
+function confirmAllDialog(g) {
+  const n = g.ids.length;
+  const status = el('p', { class: 'small', role: 'status' });
+  const alert = el('div', { class: 'item blocks', role: 'alert', hidden: true });
+  const go = el('button', { type: 'button' }, `Confirm all ${n} as recorded`);
+  openDialog(close => [
+    el('h2', {}, `Confirm all ${n} from ${g.supplier}`), alert,
+    el('p', {}, `These ${n} entries are marked confirmed with the amounts as the finance agent recorded them. Check them against your statement first.`),
+    el('ul', { class: 'plain small' }, g.entries.map(e => el('li', {}, el('b', {}, e.id), ` · ${dayText(e.date)} · ${e.description} · ${formatDkk(e.amount_dkk)}`))),
+    el('p', { class: 'muted small' }, 'One change in your Factory repository. A wrong amount: confirm the entries one by one instead.'),
+    status,
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'), go)
+  ]);
+  go.addEventListener('click', async () => {
+    go.disabled = true; go.textContent = 'Saving…'; status.textContent = 'Saving to your Factory repository…'; alert.hidden = true;
+    try {
+      await saveLedger(text => {
+        const r = confirmEntries(text, g.ids.map(id => ({ id })), { today: today() });
+        return { files: { [`${FIN}ledger.csv`]: r.text }, message: r.message, result: r };
+      }, () => { status.textContent = 'Someone else changed the accounts at the same moment. Trying again…'; });
+      $('dialog').close();
+      toast(`${n} entries from ${g.supplier} confirmed.`);
+      dropAccounting();
+      if ((location.hash.slice(1) || '').startsWith('accounting')) route();
+    } catch (e) {
+      alert.textContent = e?.conflict ? 'Someone else changed the accounts at the same time, so nothing was confirmed. Press Confirm all to try again.' : saveError(e, 'confirmation');
+      alert.hidden = false; status.textContent = ''; go.disabled = false; go.textContent = `Confirm all ${n} as recorded`;
+    }
+  });
+}
+
+// ACC-2-6: a receipt from the API as a Blob URL: images in a dialog, PDFs in a new tab (or a download).
+async function openReceipt(v, e, link) {
+  const sha = v.files.get(e.receipt);
+  if (!sha) { toast('The receipt file is not in your Factory repository.', true); return; }
+  const label = link.textContent;
+  link.textContent = 'Opening…'; link.disabled = true;
+  try {
+    const bytes = await state.gh.blobBytes(sha);
+    const ext = (/\.([a-z0-9]+)$/i.exec(e.receipt) || [])[1]?.toLowerCase() || '';
+    const type = receiptType(ext === 'jpeg' ? 'jpg' : ext);
+    const url = URL.createObjectURL(new Blob([bytes], { type }));
+    if (type.startsWith('image/')) {
+      openDialog(close => [el('h2', {}, `Receipt for ${e.id}`), el('img', { src: url, alt: `Receipt for ${e.id}`, class: 'receiptimg' }),
+        el('div', { class: 'row end' }, el('button', { type: 'button', onclick: close }, 'Close'))]);
+      $('dialog').addEventListener('close', () => URL.revokeObjectURL(url), { once: true });
+    } else {
+      const w = window.open(url, '_blank');
+      if (!w) { const a = el('a', { href: url, download: `${e.id}-receipt.${ext || 'pdf'}` }); document.body.append(a); a.click(); a.remove(); }
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+  } catch (err) { toast(`The receipt could not be opened: ${errText(err)}`, true); }
+  finally { link.textContent = label; link.disabled = false; }
+}
+
+function accTile(title, value, help, { edge = '', valueClass = '', sub = null, href = null, onclick = null } = {}) {
+  const kids = [el('h3', {}, title), el('b', { class: `value ${valueClass}`.trim() }, value), sub ? el('p', { class: 'sub small' }, sub) : null, el('p', { class: 'muted small' }, help)];
+  return href ? el('a', { class: `tile linktile ${edge}`.trim(), href, onclick }, kids) : el('div', { class: `tile ${edge}`.trim() }, kids);
+}
+
+function monthChart(s) {
+  const months = s.months;
+  if (!s.count) return el('p', { class: 'muted' }, 'Nothing recorded in this period.');
+  const max = Math.max(1, ...months.flatMap(m => [m.income, m.expenses]));
+  const higher = months.filter(m => m.expenses > m.income).length;
+  const top = months.reduce((a, m) => (m.expenses > (a?.expenses || 0) ? m : a), null);
+  const caption = `Money out was higher than money in in ${higher} of ${months.length} months.${top ? ` Most out: ${monthText(top.month)}, ${formatDkk(top.expenses, { tile: true })}.` : ''}`;
+  const plot = el('div', { class: 'plot', 'aria-hidden': 'true' }, months.map(m => el('div', { class: 'mcol' },
+    el('div', { class: 'bars' },
+      el('span', { class: 'mbar in', style: `--v:${m.income};--max:${max}`, title: `${monthText(m.month)}: money in ${formatDkk(m.income)}` }),
+      el('span', { class: 'mbar out', style: `--v:${m.expenses};--max:${max}`, title: `${monthText(m.month)}: money out ${formatDkk(m.expenses)}` })),
+    el('span', { class: 'mlabel' }, MONTHS[Number(m.month.slice(5, 7)) - 1]))));
+  const scroller = el('div', { class: 'plotwrap' }, plot);
+  requestAnimationFrame(() => { scroller.scrollLeft = scroller.scrollWidth; });
+  const rows = months.map(m => el('tr', {}, el('td', {}, monthText(m.month)), el('td', {}, formatDkk(m.income)), el('td', {}, formatDkk(m.expenses)),
+    el('td', { class: m.income - m.expenses < 0 ? 'bad' : '' }, `${m.income - m.expenses < 0 ? 'Loss ' : m.income - m.expenses > 0 ? 'Profit ' : ''}${formatDkk(Math.abs(m.income - m.expenses))}`)));
+  return el('div', { class: 'stack', style: 'gap:10px' },
+    el('figure', { class: 'chart' },
+      el('div', { class: 'legend small' }, el('span', {}, el('span', { class: 'swatch s-in' }), ' Money in'), el('span', {}, el('span', { class: 'swatch s-out' }), ' Money out')),
+      scroller,
+      months.length > 8 ? el('p', { class: 'muted small swipehint' }, 'Swipe for earlier months') : null,
+      el('figcaption', { class: 'small' }, caption)),
+    el('details', { open: true }, el('summary', {}, 'The numbers'), table(['Month', 'Money in', 'Money out', 'Profit/Loss'], rows)));
+}
+
+function shareRows(rows, total, barClass) {
+  const top = rows.slice(0, 8), rest = rows.slice(8);
+  if (rest.length) top.push({ name: `Other (${rest.length})`, amount: rest.reduce((n, r) => n + r.amount, 0) });
+  return el('div', { class: 'shares' }, top.map(r => {
+    const share = total ? Math.round(r.amount / total * 100) : 0;
+    return el('div', { class: 'share' },
+      el('div', { class: 'spread' }, el('span', {}, r.name), el('span', { class: 'nums' }, `${formatDkk(r.amount, { tile: true })} · ${share}%`)),
+      el('div', { class: `sbar ${barClass}`, 'aria-hidden': 'true' }, el('span', { style: `width:${Math.max(2, share)}%` })));
+  }));
+}
+function whereSection(s) {
+  let by = state.accBy || 'type';
+  const list = el('div', {});
+  const chips = ['type', 'product'].map(k => el('button', { type: 'button', 'aria-pressed': String(by === k), onclick: () => { by = state.accBy = k; draw(); } }, k === 'type' ? 'By type' : 'By product'));
+  function draw() {
+    for (const b of chips) b.setAttribute('aria-pressed', String(b.textContent === (by === 'type' ? 'By type' : 'By product')));
+    if (!s.count) { list.replaceChildren(el('p', { class: 'muted' }, 'Nothing recorded in this period.')); return; }
+    const out = by === 'type'
+      ? s.byCategory.filter(c => c.kind === 'expense' && c.amount > 0).map(c => ({ name: c.label, amount: c.amount }))
+      : s.byProduct.filter(p => p.expenses > 0).map(p => ({ name: accProduct(p.product === 'Company' ? '' : p.product), amount: p.expenses })).sort((a, b) => b.amount - a.amount);
+    const ins = s.byCategory.filter(c => c.kind === 'income' && c.amount > 0).map(c => ({ name: c.label, amount: c.amount }));
+    list.replaceChildren(...[
+      out.length ? shareRows(out, s.expenses, 'out') : el('p', { class: 'muted' }, 'No money out in this period.'),
+      by === 'product' ? el('p', { class: 'muted small' }, '"Company" means not for one product.') : null,
+      ins.length ? el('h3', { class: 'subhead' }, 'Where money comes from') : null,
+      ins.length ? shareRows(ins, s.income, 'in') : null].filter(Boolean));
+  }
+  draw();
+  return el('section', { class: 'section accwhere' }, el('h2', {}, 'Where the money goes'), el('div', { class: 'chips', role: 'group', 'aria-label': 'Show by' }, chips), list);
+}
+
+function plansSection(v, now) {
+  const current = currentPlans(v.periods, now);
+  const per = p => (p.period === 'yearly' ? 'a year' : 'a month');
+  const paid = current.filter(p => p.price > 0).sort((a, b) => b.price - a.price), free = current.filter(p => !(p.price > 0));
+  const row = p => el('div', { class: 'planrow' },
+    el('div', { class: 'spread' }, el('b', {}, `${p.supplier} · ${p.plan}`), el('span', { class: 'nums' }, `${formatMoney(p.price, p.currency)} ${per(p)}`)),
+    el('p', { class: 'small' }, `since ${dayText(p.from)}${p.product ? ` · ${accProduct(p.product)}` : ''}`,
+      p.price > 0 ? null : [' ', el('span', { class: 'pill quiet' }, 'Free')], p.status === 'estimate' ? [' ', el('span', { class: 'pill warn' }, 'Unconfirmed')] : null),
+    p.note ? el('p', { class: 'muted small' }, p.note) : null);
+  const changes = planChanges(v.periods);
+  const short = p => `${formatMoney(p.price, p.currency, { short: true })} ${per(p)}`;
+  const changeText = c => (c.before && c.after
+    ? `${dayText(c.date)} · ${c.supplier}: ${c.before.plan === c.after.plan ? c.after.plan : `${c.before.plan} → ${c.after.plan}`} (${per(c.before) === per(c.after) ? `${formatMoney(c.before.price, c.before.currency, { short: true })} → ${short(c.after)}` : `${short(c.before)} → ${short(c.after)}`})`
+    : c.after ? `${dayText(c.date)} · Started: ${c.supplier}, ${c.after.plan} (${short(c.after)})` : `${dayText(c.date)} · Ended: ${c.supplier}, ${c.before.plan}`);
+  return el('section', { class: 'section accplans' }, el('h2', {}, 'Your plans'),
+    ...(current.length ? [el('div', { class: 'plans' }, [...paid, ...free].map(row))]
+      : [el('p', { class: 'muted' }, 'No plans recorded yet. The finance agent lists the services the company uses.'),
+        el('div', { class: 'row' }, el('button', { class: 'ghost', type: 'button', onclick: askFinance }, 'Ask the finance agent…'))]),
+    changes.length ? el('h3', { class: 'subhead' }, 'Plan changes') : null,
+    changes.length ? el('ul', { class: 'plain small changes' }, changes.slice(0, 12).map(c => el('li', {}, changeText(c)))) : null);
+}
+
+function taxSection(v, now) {
+  const head = el('h2', {}, 'Tax and VAT');
+  const ask = () => financeAskDialog('Ask the tax advisor', '/finance tax: write the tax and VAT rules for the company (company/finance/tax-rules.json)');
+  if (!v.tax) {
+    return el('section', { class: 'section acctax' }, head, el('p', {}, "The tax advisor hasn't written the rules yet."),
+      el('div', { class: 'row' }, el('button', { class: 'ghost', type: 'button', onclick: ask }, 'Ask the tax advisor')));
+  }
+  if (v.tax.problems.length) {
+    return el('section', { class: 'section acctax' }, head,
+      el('div', { class: 'item blocks' }, el('div', { class: 'what' }, 'The tax rules could not be read:', el('ul', { class: 'errs small' }, v.tax.problems.map(p => el('li', {}, p))))),
+      el('div', { class: 'row' }, el('button', { class: 'ghost', type: 'button', onclick: ask }, 'Ask the tax advisor'),
+        el('a', { href: ghBlob('main', `${FIN}tax-rules.json`), target: '_blank', rel: 'noopener' }, 'Open the file on GitHub')));
+  }
+  const rules = v.tax.rules, y = Number(now.slice(0, 4));
+  const year = summariseMoney(v.entries, { from: `${y}-01-01`, to: `${y}-12-31`, today: now });
+  const last12 = summariseMoney(v.entries, { from: addDays(addMonths(now, -windowMonths(rules)), 1), to: now, today: now });
+  const t = taxView(year, rules, { year: y, last12 });
+  let vatPart;
+  if (t.vat.registered) {
+    vatPart = el('p', {}, `VAT to pay this period ${aboutDkk(year.vatCharged - year.vatPaid)} (VAT on sales minus VAT on costs)`);
+  } else {
+    const label = `Sales in the last ${rules.vat.threshold_window}: ${formatDkk(t.vat.turnover, { tile: true })} of ${formatDkk(t.vat.threshold, { tile: true })} (${t.vat.percent}%)`;
+    vatPart = el('div', { class: 'stack', style: 'gap:6px' },
+      el('p', { id: 'vat-label' }, label),
+      el('div', { class: `meter lv-${t.vat.level}`, role: 'meter', 'aria-labelledby': 'vat-label', 'aria-valuemin': '0', 'aria-valuemax': String(Math.round(t.vat.threshold / 100)),
+        'aria-valuenow': String(Math.round(t.vat.turnover / 100)), 'aria-valuetext': `${formatDkk(t.vat.turnover, { tile: true })} of ${formatDkk(t.vat.threshold, { tile: true })}, ${t.vat.percent}% of the VAT limit` },
+        el('span', { style: `width:${Math.min(100, Math.max(0, t.vat.percent))}%` })),
+      t.vat.level === 'close' ? el('p', { class: 'warntext small' }, el('b', {}, 'Getting close: plan to register for VAT')) : null,
+      t.vat.level === 'over' ? el('p', { class: 'bad small' }, el('b', {}, 'Over the limit: you must register for VAT')) : null,
+      rules.vat.sources?.length ? el('p', { class: 'small row' }, 'Sources: ', sourceLinks(rules.vat.sources)) : null);
+  }
+  const estimate = e => el('div', { class: 'card estimate' },
+    el('div', { class: 'row' }, el('b', {}, e.label), el('span', { class: 'pill info' }, 'Estimate'), e.unverified ? el('span', { class: 'pill warn' }, 'Not verified') : null),
+    e.appliesTo === 'profit' && e.base === 0
+      ? el('p', {}, 'No profit this year, so no tax on profit (estimate).')
+      : [el('b', { class: 'big' }, aboutDkk(e.tax)),
+        el('p', { class: 'small' }, `tax on this year's ${e.appliesTo === 'revenue' ? 'money in' : 'profit'} of ${formatDkk(e.base, { tile: true })} at about ${Math.round(e.rate * 1000) / 10}%`)],
+    el('p', { class: 'small' }, el('b', {}, 'What this leaves out:'), ' ', e.note),
+    e.sources.length ? el('p', { class: 'small row' }, sourceLinks(e.sources)) : null);
+  return el('section', { class: 'section acctax' }, head,
+    el('div', { class: 'note' }, el('p', {}, el('b', {}, 'Rough estimates to help you plan. Not tax advice: check with an accountant before you decide.')),
+      el('p', { class: 'muted small' }, `Rules checked ${dayText(rules.checked)} by the tax advisor`)),
+    el('p', {}, el('b', {}, TAX_STATUS_LINE[rules.status] || rules.status)),
+    rules.vat.note ? el('p', { class: 'small' }, rules.vat.note) : null,
+    vatPart,
+    t.estimates.length ? el('div', { class: 'stack estimates', style: 'gap:10px' }, t.estimates.map(estimate)) : null,
+    rules.notes.length ? el('ul', { class: 'small notes' }, rules.notes.map(n => el('li', {}, n))) : null);
+}
+
+// ACC-5-10: all entries of the period, filtered in place.
+function entriesSection(v, list, setPeriod) {
+  const F = state.accF;
+  const typeSel = el('select', { id: 'acc-type' }, el('option', { value: '' }, 'All types'), v.types.map(t => el('option', { value: t.id }, t.label)));
+  const prodSel = el('select', { id: 'acc-product' }, el('option', { value: '' }, 'All products'), el('option', { value: 'company' }, 'Company'),
+    state.data.products.map(p => el('option', { value: p.slug }, p.name)));
+  const statusSel = el('select', { id: 'acc-status' }, [['', 'All'], ['estimate', 'Unconfirmed'], ['confirmed', 'Confirmed']].map(([x, t]) => el('option', { value: x }, t)));
+  const search = el('input', { id: 'acc-search', type: 'search', placeholder: 'Description, supplier or note', autocomplete: 'off' });
+  typeSel.value = F.category; prodSel.value = F.product; statusSel.value = F.status; search.value = F.q;
+  const kindChips = [['', 'All'], ['expense', 'Money out'], ['income', 'Money in']].map(([k, t]) => el('button', { type: 'button', 'aria-pressed': String(F.kind === k), 'data-kind': k,
+    onclick: () => { F.kind = k; draw(); } }, t));
+  const clear = el('button', { type: 'button', class: 'linkish small', onclick: () => reset() }, 'Clear');
+  const status = el('p', { class: 'muted small', role: 'status' });
+  const body = el('div', {});
+  let limit = 50;
+  const reset = () => { Object.assign(F, { kind: '', category: '', product: '', status: '', q: '' }); typeSel.value = prodSel.value = statusSel.value = search.value = ''; limit = 50; draw(); };
+  typeSel.addEventListener('change', () => { F.category = typeSel.value; draw(); });
+  prodSel.addEventListener('change', () => { F.product = prodSel.value; draw(); });
+  statusSel.addEventListener('change', () => { F.status = statusSel.value; draw(); });
+  search.addEventListener('input', () => { F.q = search.value; draw(); });
+  const sorted = [...list].sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
+  const row = e => {
+    const est = e.status === 'estimate';
+    const rec = e.receipt ? el('button', { type: 'button', class: 'linkish small', onclick: ev => openReceipt(v, e, ev.currentTarget) }, 'View receipt') : null;
+    const under = [e.currency !== 'DKK' ? formatMoney(e.amount, e.currency) : null, e.vat_dkk > 0 ? `incl. ${plainCents(e.vat_dkk)} VAT` : null].filter(Boolean).join(' · ');
+    return el('tr', { class: `${est ? 'unconf' : ''}${state.accNew === e.id ? ' isnew' : ''}`.trim(), 'data-id': e.id, tabindex: state.accNew === e.id ? '-1' : null },
+      el('td', { class: 'c-date', 'data-label': 'Date' }, dayText(e.date)),
+      el('td', { class: 'c-what', 'data-label': 'What' }, el('b', {}, e.description), el('span', { class: 'muted small' }, [e.supplier, e.supplier_country].filter(Boolean).join(' · ')),
+        e.note ? el('span', { class: 'muted small note-line' }, e.note) : null),
+      el('td', { class: 'c-type', 'data-label': 'Type' }, e.categoryLabel),
+      el('td', { class: 'c-product', 'data-label': 'Product' }, accProduct(e.product)),
+      el('td', { class: 'c-amount', 'data-label': 'Amount' }, el('span', { class: e.kind === 'income' ? 'ok amt' : 'amt' }, signed(e)), under ? el('span', { class: 'muted small' }, under) : null),
+      el('td', { class: 'c-receipt', 'data-label': 'Receipt' }, rec || el('span', { class: 'muted small' }, '—')),
+      el('td', { class: 'c-status', 'data-label': 'Status' },
+        el('div', { class: 'row' }, est ? el('span', { class: 'pill warn' }, 'Unconfirmed — recorded by the finance agent') : el('span', { class: 'pill ok' }, 'Confirmed'),
+          state.accNew === e.id ? el('span', { class: 'pill info' }, 'New') : null),
+        est ? el('div', { class: 'row' }, el('button', { type: 'button', class: 'small', onclick: () => confirmDialog(v, e) }, 'Confirm…'),
+          el('button', { type: 'button', class: 'ghost small', onclick: () => notRight(e) }, 'Not right…')) : null));
+  };
+  function draw() {
+    for (const b of kindChips) b.setAttribute('aria-pressed', String(b.dataset.kind === F.kind));
+    const q = F.q.trim().toLowerCase();
+    const shown = sorted.filter(e => (!F.kind || e.kind === F.kind) && (!F.category || e.category === F.category) && (!F.status || e.status === F.status)
+      && (!F.product || (F.product === 'company' ? !e.product : e.product === F.product))
+      && (!q || `${e.description}\n${e.supplier}\n${e.note}`.toLowerCase().includes(q)));
+    clear.hidden = !(F.kind || F.category || F.product || F.status || q);
+    const out = shown.filter(e => e.kind === 'expense').reduce((n, e) => n + e.amount_dkk, 0), inn = shown.filter(e => e.kind === 'income').reduce((n, e) => n + e.amount_dkk, 0);
+    status.textContent = `Showing ${shown.length} of ${sorted.length} ${sorted.length === 1 ? 'entry' : 'entries'} · ${formatDkk(out)} out · ${formatDkk(inn)} in`;
+    if (!sorted.length) {
+      body.replaceChildren(el('p', { class: 'muted' }, 'No entries in this period. '), el('button', { type: 'button', class: 'linkish', onclick: () => setPeriod('all-time') }, 'Show all time'));
+      return;
+    }
+    if (!shown.length) { body.replaceChildren(el('p', { class: 'muted' }, 'No entries match these filters. ', el('button', { type: 'button', class: 'linkish', onclick: reset }, 'Clear filters'))); return; }
+    const head = ['Date', 'What', 'Type', 'Product', 'Amount', 'Receipt', 'Status'];
+    body.replaceChildren(el('div', { class: 'tablewrap' }, el('table', { class: 'kpitable entries' },
+      el('thead', {}, el('tr', {}, head.map(h => el('th', { scope: 'col', class: h === 'Amount' ? 'c-num' : null }, h)))),
+      el('tbody', {}, shown.slice(0, limit).map(row)))),
+    ...(shown.length > limit ? [el('button', { type: 'button', class: 'ghost', onclick: () => { limit += 50; draw(); } }, 'Show 50 more')] : []));
+  }
+  draw();
+  const groups = confirmGroups(v.entries);
+  const node = el('section', { class: 'section accentries', id: 'acc-entries' },
+    el('div', { class: 'spread' }, el('h2', {}, 'All entries'), el('button', { type: 'button', onclick: addEntryDialog }, 'Add an entry')),
+    groups.length ? el('div', { class: 'row' }, groups.map(g => el('button', { type: 'button', class: 'ghost small', onclick: () => confirmAllDialog(g) },
+      `Confirm all ${g.ids.length} from ${g.supplier} as recorded…`))) : null,
+    el('div', { class: 'row filters accfilters' },
+      el('div', { class: 'chips', role: 'group', 'aria-label': 'Money in or out' }, kindChips),
+      labelled('Type', typeSel), labelled('Product', prodSel), labelled('Status', statusSel), labelled('Search', search, 'grow'), clear),
+    status, body);
+  const showUnconfirmed = () => { reset(); F.status = 'estimate'; statusSel.value = 'estimate'; draw(); node.scrollIntoView({ block: 'start' }); };
+  return { node, showUnconfirmed };
+}
+
+function viewAccounting(params) {
+  const d = state.data; if (!d) return needsSetup();
+  const period = ACC_PERIODS.some(([k]) => k === params.get('period')) ? params.get('period') : 'this-year';
+  state.accF ||= { kind: '', category: '', product: '', status: '', q: '' };
+  const select = el('select', { id: 'acc-period' }, ACC_PERIODS.map(([k, t]) => el('option', { value: k, selected: k === period }, t)));
+  const range = el('span', { class: 'muted small' });
+  const body = el('div', {}, el('p', { class: 'muted pad', role: 'status' }, 'Reading the accounts…'));
+  $('view').setAttribute('aria-busy', 'true');
+  const now = today();
+  const setPeriod = k => { select.value = k; replaceHash(`#accounting?period=${k}`); show(); };
+  select.addEventListener('change', () => setPeriod(select.value));
+  const draw = v => {
+    $('view').removeAttribute('aria-busy');
+    if (v.notSetUp) { range.textContent = ''; body.replaceChildren(el('div', { class: 'card notice' }, el('p', {}, NOT_SET_UP))); return; }
+    const { from, to } = periodRange(select.value, now);
+    const inPeriod = v.entries.filter(e => (!from || e.date >= from) && (!to || e.date <= to));
+    const dates = v.entries.map(e => e.date).sort();
+    range.textContent = from ? rangeText(from, to) : dates.length ? rangeText(dates[0], dates.at(-1) > now ? dates.at(-1) : now) : '';
+    const current = currentPlans(v.periods, now);
+    const s = summariseMoney(v.entries, { from, to, today: now, plans: current });
+    const unconfirmed = v.entries.filter(e => e.status === 'estimate');
+    let entries = null;
+    const banners = [];
+    if (v.wrongHeader) {
+      banners.push(el('div', { class: 'item blocks', role: 'alert' }, el('div', { class: 'what' }, "The accounts file's columns are not the expected ones. The finance agent can fix it."),
+        el('div', { class: 'row' }, el('button', { class: 'ghost small', type: 'button', onclick: () => financeAskDialog('Ask the finance agent', '/finance record: the columns of company/finance/ledger.csv are not the expected ones; please fix the header') }, 'Ask the finance agent…'))));
+    } else if (v.problems.length) {
+      const n = v.problems.length;
+      banners.push(el('div', { class: 'item blocks', role: 'alert' }, el('div', { class: 'what' },
+        `${n} ${n === 1 ? 'line in the accounts could not be read and is' : 'lines in the accounts could not be read and are'} left out of the totals:`,
+        el('ul', { class: 'errs small' }, v.problems.slice(0, 20).map(p => el('li', {}, `Line ${p.line}: ${p.reason}`))),
+        el('a', { href: ghBlob('main', `${FIN}ledger.csv`), target: '_blank', rel: 'noopener' }, 'Open the file on GitHub'))));
+    }
+    if (unconfirmed.length) {
+      banners.push(el('div', { class: 'item late' }, el('div', { class: 'what' },
+        `The finance agent recorded ${unconfirmed.length} ${unconfirmed.length === 1 ? 'cost' : 'costs'} it knows about. Check each against your bank or card statement, then confirm it, or say what's wrong.`),
+        el('div', { class: 'row' }, el('button', { class: 'small', type: 'button', onclick: () => entries?.showUnconfirmed() }, 'Show them'))));
+    }
+    const footer = el('footer', { class: 'accfoot' },
+      el('p', { class: 'muted small' }, "A management view for you. Not your official bookkeeping: once the company is registered, a registered bookkeeping system is required by law (see the tax advisor's notes)."),
+      el('p', { class: 'muted small' }, 'The files: ', ...[['ledger', 'ledger.csv'], ['plans', 'subscriptions.csv'], ['types', 'categories.json'], ['tax rules', 'tax-rules.json']]
+        .flatMap(([t, f], i) => [i ? ' · ' : '', el('a', { href: ghBlob('main', FIN + f), target: '_blank', rel: 'noopener' }, t)])));
+    if (!v.entries.length) {
+      body.replaceChildren(...banners,
+        el('div', { class: 'card notice' }, el('h3', {}, 'No money in or out recorded yet.'),
+          el('p', {}, 'Add your first cost, for example your Claude subscription, or ask the finance agent to record the costs it already knows.'),
+          el('div', { class: 'row' }, el('button', { type: 'button', onclick: addEntryDialog }, 'Add an entry'),
+            el('button', { class: 'ghost', type: 'button', onclick: () => financeAskDialog('Ask the finance agent', '/finance record: record the costs you already know (subscriptions, plan changes, hosting)') }, 'Ask the finance agent to record known costs'))),
+        el('div', { class: 'duo2' }, plansSection(v, now), taxSection(v, now)), footer);
+      return;
+    }
+    const r = s.result, loss = r < 0;
+    const fromPlans = s.recurring.items.filter(i => i.fromPlans);
+    entries = entriesSection(v, inPeriod, setPeriod);
+    const tiles = el('div', { class: 'tiles five' },
+      accTile('Money in', formatDkk(s.income, { tile: true }), 'From sales and other income'),
+      accTile('Money out', formatDkk(s.expenses, { tile: true }), 'Everything the company paid'),
+      accTile(loss ? 'Loss' : 'Profit', `${r > 0 ? '+' : ''}${formatDkk(r, { tile: true })}`, 'Money in minus money out', { edge: 'edge-line', valueClass: loss ? 'bad' : 'ok' }),
+      accTile('Each month', aboutDkk(s.recurring.perMonth), 'Costs that repeat, per month (yearly ones ÷ 12)',
+        { sub: fromPlans.length ? `incl. ${fromPlans.map(i => i.supplier).join(', ')} from your plans` : null }),
+      s.unconfirmed.count
+        ? accTile('To confirm', `${s.unconfirmed.count} · ${formatDkk(s.unconfirmed.amount, { tile: true })}`, 'Recorded by the finance agent. Check them.',
+          { edge: 'edge-warn', href: '#acc-entries', onclick: ev => { ev.preventDefault(); entries.showUnconfirmed(); } })
+        : accTile('To confirm', 'All confirmed', 'Every entry in this period is checked.', { edge: 'edge-ok' }));
+    body.replaceChildren(...banners, tiles,
+      el('div', { class: 'duo3' }, el('section', { class: 'section accmonths' }, el('h2', {}, 'Month by month'), monthChart(s)), whereSection(s)),
+      el('div', { class: 'duo2' }, plansSection(v, now), taxSection(v, now)),
+      entries.node, footer);
+    if (state.accNew) {
+      const tr = body.querySelector(`tr[data-id="${state.accNew}"]`);
+      if (tr) requestAnimationFrame(() => { tr.focus({ preventScroll: false }); });
+    }
+  };
+  const show = () => loadAccounting().then(draw, e => {
+    $('view').removeAttribute('aria-busy');
+    body.replaceChildren(el('p', { class: 'muted' }, `The accounts could not be read. Press Refresh. (${errText(e)})`));
+  });
+  show();
+  return el('div', { class: 'accounting' },
+    el('h1', {}, 'Accounting'),
+    el('p', { class: 'muted lead' }, 'Money in and out of the company, your plans, and a rough look at tax. A view for you, not your official bookkeeping.'),
+    el('div', { class: 'row filters accactions' }, labelled('Period', select), range,
+      el('button', { type: 'button', class: 'addbtn', onclick: addEntryDialog }, 'Add an entry'),
+      el('button', { type: 'button', class: 'ghost', onclick: askFinance }, 'Ask the finance agent…')),
+    body);
+}
+
+// ACC-5-17: the Overview's Money card, read in the background after the Overview has drawn.
+function moneyCard() {
+  const lines = el('div', { class: 'stack', style: 'gap:6px' }, el('p', { class: 'muted small' }, 'Reading the accounts…'));
+  const card = el('div', { class: 'card perf money' }, el('div', { class: 'spread' }, el('h2', {}, 'Money'), el('a', { href: '#accounting?period=this-year' }, 'See accounting')), lines);
+  setTimeout(() => loadAccounting().then(v => {
+    if (v.notSetUp) { lines.replaceChildren(el('p', { class: 'muted small' }, 'Accounting is not set up yet.')); return; }
+    if (!v.entries.length) { lines.replaceChildren(el('p', { class: 'muted small' }, 'Nothing recorded yet.'), el('p', {}, el('a', { href: '#accounting' }, 'Add your first cost'))); return; }
+    const now = today(), y = now.slice(0, 4);
+    const s = summariseMoney(v.entries, { from: `${y}-01-01`, to: now, today: now, plans: currentPlans(v.periods, now) });
+    const n = v.entries.filter(e => e.status === 'estimate').length;
+    lines.replaceChildren(
+      el('p', {}, el('b', { class: s.result < 0 ? 'bad' : '' }, `${s.result < 0 ? 'Loss' : 'Profit'} this year: ${formatDkk(Math.abs(s.result), { tile: true })}`)),
+      el('p', {}, el('b', {}, aboutDkk(s.recurring.perMonth)), ' a month in repeating costs'),
+      n ? el('p', { class: 'warntext' }, `${n} ${n === 1 ? 'entry' : 'entries'} to confirm`) : null);
+  }, () => lines.replaceChildren(el('p', { class: 'muted small' }, 'Could not read the accounts. Open Accounting to try again.'))), 0);
+  return card;
+}
+
 // ---------- Settings ----------
 function viewSettings() {
   const c = state.cfg;
@@ -2370,7 +3107,7 @@ async function saveWorkflows(button) {
 }
 
 // ---------- routing ----------
-const MORE_TABS = ['quality', 'kpis', 'organisation', 'workflows', 'settings'];
+const MORE_TABS = ['quality', 'kpis', 'accounting', 'organisation', 'workflows', 'settings'];
 async function route() {
   const hash = location.hash.slice(1) || 'overview';
   const tab = hash.startsWith('thread-') ? 'team' : /^(product-|video-|doc\?|company-docs$|board$)/.test(hash) ? 'projects' : hash.split('?')[0];
@@ -2392,6 +3129,7 @@ async function route() {
     : hash === 'company-docs' ? viewCompanyDocs()
     : hash === 'board' ? viewBoard()
     : tab === 'questions' ? viewQuestions(new URLSearchParams(hash.split('?')[1] || ''))
+    : tab === 'accounting' ? viewAccounting(new URLSearchParams(hash.split('?')[1] || ''))
     : (views[tab] || viewOverview)();
   view.replaceChildren(node);
 }
