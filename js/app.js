@@ -2200,7 +2200,24 @@ async function addEntryDialog() {
   guardDialog(dirty, picker.revoke);
   offlineState(save, offline);
   update();
-  save.addEventListener('click', async () => {
+  // R-9: the first version was saved, but the form changed since: keep the edits and let the CEO choose.
+  const savedEarlier = first => {
+    const asNew = el('button', { type: 'button', onclick: () => { maybeSaved = null; saveNow(); } }, 'Save as a new entry');
+    const discard = el('button', { type: 'button', class: 'ghost', onclick: () => {
+      $('dialog').close(); toast(`Your changes were discarded. ${first.id} is saved as it was first sent.`);
+      state.accNew = first.id; dropAccounting();
+      if ((location.hash.slice(1) || '').startsWith('accounting')) route();
+    } }, 'Discard');
+    alert.replaceChildren(
+      el('p', {}, `The first version was saved after all, as ${first.id}: ${first.row.description}, ${first.row.amount_dkk} DKK. The changes you made since are not saved yet.`),
+      el('p', { class: 'small' }, 'Save them as a new entry, or discard them and keep the first version.'),
+      el('div', { class: 'row' }, asNew, discard));
+    alert.hidden = false; status.textContent = '';
+    body.disabled = false; save.disabled = navigator.onLine === false; save.textContent = 'Save entry';
+    alert.scrollIntoView?.({ block: 'nearest' });
+    asNew.focus();
+  };
+  const saveNow = async () => {
     tried = true;
     await picker.ready();
     const { errors, row } = validateEntry(form(), { today: now, categories: v.types });
@@ -2211,13 +2228,17 @@ async function addEntryDialog() {
       const b64 = receipt ? await base64Of(receipt.blob) : null;
       const added = await saveLedger(text => {
         // R-5: after a save whose answer was lost, the row may be there already: then it is not added again.
-        if (maybeSaved && `\n${text.replace(/\r\n/g, '\n')}`.includes(`\n${csvLine(maybeSaved.row)}\n`)) return { files: null, result: { ...maybeSaved, recovered: true } };
+        if (maybeSaved && `\n${text.replace(/\r\n/g, '\n')}`.includes(`\n${csvLine(maybeSaved.row)}\n`)) {
+          const same = maybeSaved.receiptRef === receipt && csvLine({ ...row, id: maybeSaved.id, receipt: maybeSaved.row.receipt }) === csvLine(maybeSaved.row);
+          return { files: null, result: { ...maybeSaved, recovered: same, savedEarlier: !same } };
+        }
         const r = addEntry(text, row, { receipt: receipt && { name: receipt.name, type: receipt.type } });
-        lastTry = r;
+        lastTry = { ...r, receiptRef: receipt };
         const files = { [`${FIN}ledger.csv`]: r.text };
         if (r.receiptPath) files[r.receiptPath] = { base64: b64 };
         return { files, message: r.message, result: r };
       }, () => { status.textContent = 'Someone else changed the accounts at the same moment. Trying again…'; });
+      if (added.savedEarlier) { savedEarlier(added); return; }
       $('dialog').close();
       toast(`${added.recovered ? 'It was saved' : 'Saved'} as ${added.id}: ${added.row.description}, ${added.row.amount_dkk} DKK.`);
       state.accNew = added.id; dropAccounting();
@@ -2228,7 +2249,8 @@ async function addEntryDialog() {
       body.disabled = false; save.disabled = navigator.onLine === false; save.textContent = 'Save entry';
       alert.scrollIntoView?.({ block: 'nearest' });
     }
-  });
+  };
+  save.addEventListener('click', saveNow);
 }
 
 // ACC-5-15: confirm an entry the finance agent recorded.

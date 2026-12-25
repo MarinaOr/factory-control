@@ -304,17 +304,22 @@ const latestRate = (entries, currency) => {
   return e ? [e.amount_dkk, e.amount] : null;
 };
 
-// R-1: the repeating costs now start from the current paid plans (subscriptions.csv). A payment belongs to a plan when
-// its supplier is the plan's supplier or starts with it as a word ("Example AI Ireland, Limited" is "Example AI"), or when
-// its description names the plan (bought from a reseller). Those payments are not counted again: the plan stands for
-// them, so the payments of a plan before an upgrade are superseded. Then the latest monthly payment of each other cost
-// in the last 45 days, and yearly ones (in the last year) ÷ 12.
+// R-1 / R-8: the repeating costs now start from the current paid plans (subscriptions.csv). A payment belongs to a plan
+// when its description names the plan: from the plan's supplier (or its legal name: "Example AI Ireland, Limited" is
+// "Example AI"), or from a reseller when the plan's name is clear enough to go by ("Office Suite Personal"). From the
+// plan's supplier, a proration (an upgrade, a downgrade, a credit for unused days) and the payments made before the
+// plan started (the plan before an upgrade) belong to it too. Those payments are not counted again: the plan stands for
+// them. Any other monthly or yearly payment, from that supplier too, is a cost of its own: the latest of each in the
+// last 45 days, and yearly ones (in the last year) ÷ 12.
 const escapeRe = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const PRORATION = /\b(?:upgrade|downgrade|prorat\w*|credit|unused)\b/i;
 function belongsTo(e, p) {
   const supplier = p.supplier.trim(), plan = p.plan.trim();
-  if (supplier && new RegExp(`^${escapeRe(supplier)}(?![\\p{L}\\p{N}])`, 'iu').test(e.supplier.trim())) return true;
-  // A plan name of one short word ("Pro", "Team") names too much to go by.
-  return (plan.includes(' ') || plan.length >= 8) && new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(plan)}(?![\\p{L}\\p{N}])`, 'iu').test(e.description);
+  const fromSupplier = Boolean(supplier) && new RegExp(`^${escapeRe(supplier)}(?![\\p{L}\\p{N}])`, 'iu').test(e.supplier.trim());
+  const namesPlan = Boolean(plan) && new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(plan)}(?![\\p{L}\\p{N}])`, 'iu').test(e.description);
+  if (fromSupplier) return namesPlan || PRORATION.test(e.description) || e.date < p.from;
+  // From someone else: only a plan name of more than one short word ("Pro" or "Team" names too much to go by).
+  return namesPlan && (plan.includes(' ') || plan.length >= 8);
 }
 // A plan's price in øre of DKK a month. A DKK price is used as it is (Danish prices include VAT); another currency is
 // without VAT, as the price page shows it: × the rate of the plan's latest payment, and × its VAT share when it had VAT.
