@@ -40,7 +40,7 @@ export const ROWS = [
   { ...CLAUDE, id: 'L-0002', date: '2026-10-03', description: 'Claude Pro, October' },
   { ...CLAUDE, id: 'L-0003', date: '2026-11-03', description: 'Claude Pro, November' },
   { ...CLAUDE, id: 'L-0004', date: '2026-12-03', description: 'Claude Pro, December' },
-  { id: 'L-0005', date: '2026-11-20', kind: 'expense', category: 'hosting', description: 'Hosting, November', supplier: 'Example Hosting', supplier_country: 'IE',
+  { id: 'L-0005', date: '2026-11-20', kind: 'expense', category: 'hosting', description: 'Hosting Starter, November', supplier: 'Example Hosting', supplier_country: 'IE',
     amount: '5.00', currency: 'EUR', amount_dkk: '37.30', vat_dkk: '0.00', product: 'tidy-tasks', recurring: 'monthly', receipt: RECEIPT_L5, status: 'confirmed', source: 'ceo' },
   { id: 'L-0006', date: '2026-12-01', kind: 'income', category: 'sales', description: 'First sales, December', supplier: 'App Store', supplier_country: 'US',
     amount: '72.46', currency: 'USD', amount_dkk: '500.00', vat_dkk: '0.00', product: 'tidy-tasks', recurring: 'none', status: 'confirmed', source: 'ceo', note: 'payout' },

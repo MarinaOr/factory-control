@@ -79,8 +79,9 @@ test('ACC-R2-1: a plan bought from a reseller counts once: the payment names the
   assert.equal(r.items.length, 1);
 });
 
-test('ACC-R2-1: a payment under the supplier\'s legal name belongs to its plan, even when it does not name the plan', () => {
-  const row = { ...AI, id: 'L-0001', date: '2026-12-10', description: 'Monthly subscription, December', amount: '125.00', amount_dkk: '937.50', vat_dkk: '187.50' };
+// Changed by R-8 (round 3): a payment belongs to a plan only when it names the plan (or is a proration of it).
+test('ACC-R2-1 / ACC-R3-1: a payment under the supplier\'s legal name that names the plan belongs to it', () => {
+  const row = { ...AI, id: 'L-0001', date: '2026-12-10', description: 'Studio Max, December', amount: '125.00', amount_dkk: '937.50', vat_dkk: '187.50' };
   const r = recurring([row], [R1_PLANS[1]]);
   assert.equal(r.perMonth, 93750);
   assert.equal(r.items.length, 1);
@@ -90,6 +91,37 @@ test('ACC-R2-1: the first round\'s fixtures still give 288 DKK a month', () => {
   const { entries } = parseLedger(F.LEDGER, CATS);
   const r = summarise(entries, { from: null, to: null, today: F.TODAY, plans: currentPlans(parseSubscriptions(F.SUBSCRIPTIONS), F.TODAY) }).recurring;
   assert.equal(r.perMonth, F.EXPECT.recurring);
+});
+
+// ---------- R-8 (round 3) another cost from a plan's supplier ----------
+// ASSUMPTION (R-8): a payment belongs to a plan only when its description names the plan, or it is a proration of that
+// plan (an upgrade, a downgrade or a credit for unused days). Any other monthly or yearly payment from the same supplier
+// is a cost of its own and is added. The payments of the plan before an upgrade still count as the new plan (R-1).
+const usage = (id, date, description, dkk, recurring = 'monthly') => ({ ...AI, id, date, description, currency: 'DKK', amount: dkk, amount_dkk: dkk, vat_dkk: '0.00', recurring });
+const STUDIO = ['Example AI', 'Studio Pro', '150.00', 'DKK', 'monthly', '2026-09-01', '', '', 'confirmed', 'invented price'];
+
+test('ACC-R3-1 (R-8): a separate monthly cost from a plan\'s supplier is added: a 150 DKK plan and 300 DKK of API usage are 450 DKK', () => {
+  const r = recurring([usage('L-0001', '2026-11-05', 'Studio Pro, November', '150.00'), usage('L-0002', '2026-11-05', 'API usage, November', '280.00'),
+    usage('L-0003', '2026-12-05', 'Studio Pro, December', '150.00'), usage('L-0004', '2026-12-05', 'API usage, December', '300.00')], [STUDIO]);
+  assert.equal(r.perMonth, 45000, `got ${r.perMonth} from ${JSON.stringify(r.items.map(i => [i.supplier, i.description, i.perMonth]))}`);
+  assert.equal(r.items.filter(i => i.fromPlans).length, 1, 'the plan once');
+  assert.deepEqual(r.items.filter(i => !i.fromPlans).map(i => [i.description, i.perMonth]), [['API usage, December', 30000]], 'the latest API usage');
+});
+
+test('ACC-R3-1 (R-8): a yearly add-on from the plan\'s supplier is added too (÷ 12)', () => {
+  const r = recurring([usage('L-0001', '2026-12-05', 'Studio Pro, December', '150.00'), usage('L-0002', '2026-10-01', 'Extra storage, 12 months', '1200.00', 'yearly')], [STUDIO]);
+  assert.equal(r.perMonth, 15000 + 10000);
+});
+
+test('ACC-R3-1 (R-8): the R-1 upgrade still counts once, and other usage from that supplier is added', () => {
+  const r = recurring([...R1_LEDGER, { ...AI, id: 'L-0006', date: '2026-12-12', description: 'API usage, November', amount: '40.00', amount_dkk: '300.00', vat_dkk: '60.00' }], R1_PLANS);
+  assert.equal(r.perMonth, 93750 + 4000 + 3730 + 30000, `got ${r.perMonth} from ${JSON.stringify(r.items.map(i => [i.supplier, i.description, i.perMonth]))}`);
+  assert.ok(!r.items.some(i => /^Studio Pro\b/.test(i.description) || /upgrade/.test(i.description)), 'the Pro payments and the upgrade are still the Max plan');
+});
+
+test('ACC-R3-1 (R-8): the plan is not counted twice when its own payment does not repeat', () => {
+  const r = recurring([usage('L-0001', '2026-12-05', 'Studio Pro, December', '150.00'), usage('L-0002', '2026-12-06', 'API usage, one-off top-up', '500.00', 'none')], [STUDIO]);
+  assert.equal(r.perMonth, 15000, 'a one-off payment is not a monthly cost');
 });
 
 // ---------- R-2 control characters ----------

@@ -162,8 +162,9 @@ const metricsReads = { served: 0 };
 // ACC-2-2: blobs created through the API (binary ones kept as bytes), and every git write in order: ['blob', encoding, sha],
 // ['tree', paths], ['commit', message]. ACC-2-3: race.left ref updates of main are beaten by someone else's commit (race.move).
 const binBlobs = new Map(), gitLog = [], race = { left: 0, move: null };
-// ACC-R2-5: lose.left ref updates of main are applied, but their answer is lost (the request times out).
-const lose = { left: 0 };
+// ACC-R2-5: lose.left ref updates of main are applied, but their answer is lost (the request times out). ACC-R3-2: then
+// lose.after() runs (someone else commits on top), so reading main again doesn't show whether it landed.
+const lose = { left: 0, after: null };
 // MODEL-2-1: reads of the agent files on main (.claude/agents/<id>.md), as blobs or through the contents API.
 const agentReads = { blobs: 0, contents: 0 };
 
@@ -290,7 +291,7 @@ async function newPage(opts) {
     const blob = /\/git\/blobs\/([0-9a-f]+)$/.exec(u.pathname)?.[1];
     if (blob && [...filesAt('main')].some(([p, s]) => s === blob && p.startsWith('.claude/agents/'))) agentReads.blobs++;
     const [status, json, headers = {}] = api(req.method(), u.pathname, u.searchParams, req.postData() ? JSON.parse(req.postData()) : null);
-    if (lose.left > 0 && req.method() === 'PATCH' && u.pathname.endsWith('/git/refs/heads/main') && status === 200) { lose.left--; await route.abort('timedout'); return; }
+    if (lose.left > 0 && req.method() === 'PATCH' && u.pathname.endsWith('/git/refs/heads/main') && status === 200) { lose.left--; lose.after?.(); await route.abort('timedout'); return; }
     await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(json),
       headers: { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'ETag, Link, X-GitHub-Request-Id', ...headers } });
   });
@@ -1993,7 +1994,7 @@ await step('ACC-3 / ACC-5-2..5-10: the Accounting screen: tiles, month by month,
     await list.getByText('Clear', { exact: true }).first().click();
     // ACC-2-6: a PDF receipt opens from the API, as a Blob URL (a new tab, or a download where the browser can't show it).
     const opened = Promise.race([p.context().waitForEvent('page').then(x => x.url()), p.waitForEvent('download').then(d => d.url())]);
-    await entryRow(p, 'Hosting, November').getByText('View receipt').click();
+    await entryRow(p, 'Hosting Starter, November').getByText('View receipt').click();
     assert.match(await opened, /^blob:/, 'a Blob URL, never a link with the token');
     // ACC-3-9 / ACC-5-2: the footer and the files on GitHub.
     await p.getByText("A management view for you. Not your official bookkeeping: once the company is registered, a registered bookkeeping system is required by law (see the tax advisor's notes).").waitFor();
@@ -2367,6 +2368,67 @@ await step('ACC-R2-7: a HEIC or HEIF receipt offers a download link instead of a
       await dlg.waitFor({ state: 'hidden' });
     }
   } finally { await p.context().close(); }
+});
+
+// ACC-R3-2 (R-9): the first save landed but its answer was lost and main moved on, so the app can't tell. The CEO then
+// changes the form and presses Save entry again: the edits are never dropped without a word.
+async function uncertainThenEdit(p) {
+  await tile(p, 'Money out').waitFor();
+  await p.getByRole('button', { name: 'Add an entry' }).first().click();
+  const dlg = addDialog(p);
+  await fillEntry(dlg, { type: 'Software and apps', what: 'Notes app', who: 'Example Notes', amount: '25' });
+  lose.left = 1; lose.after = () => someoneAdds('Bank fee R3'); // L-0010, on top of the CEO's L-0009
+  await dlg.getByRole('button', { name: 'Save entry' }).click();
+  await until(() => lose.left === 0, 'the ref update', 15000);
+  await p.waitForFunction(() => [...document.querySelectorAll('dialog[open] button')].some(b => b.textContent.trim() === 'Save entry' && !b.disabled), null, { timeout: 20000 });
+  assert.match(ledgerNow(), /^L-0009,2026-12-20,expense,software,Notes app,Example Notes,DK,25\.00,/m, 'the first version landed');
+  await dlg.getByLabel('What was it for?').fill('Notes app Plus');
+  await dlg.getByLabel('Amount', { exact: true }).fill('30');
+  const commits0 = commitsSoFar();
+  await dlg.getByRole('button', { name: 'Save entry' }).click();
+  await alertSays(p, /L-0009|first version/i);
+  await p.waitForTimeout(500);
+  const say = await textOf(dlg.getByRole('alert'));
+  assert.match(say, /L-0009|first version/i, `it says the first version was saved: ${say}`);
+  assert.ok(await dlg.isVisible(), 'the form stays open');
+  assert.equal(await dlg.getByLabel('What was it for?').inputValue(), 'Notes app Plus', 'with the edits');
+  assert.match(await dlg.getByLabel('Amount', { exact: true }).inputValue(), /^30([.,]00)?$/);
+  await dlg.getByRole('button', { name: 'Save as a new entry' }).waitFor();
+  await dlg.getByRole('button', { name: 'Discard', exact: true }).waitFor();
+  assert.equal(commitsSoFar(), commits0, 'nothing more was written yet');
+  assert.doesNotMatch(await p.locator('#toast').innerText(), /It was saved/, 'no toast with the old values');
+  assert.doesNotMatch(ledgerNow(), /Notes app Plus/);
+  return dlg;
+}
+
+await step('ACC-R3-2 (R-9): edits after an uncertain save that landed are kept: "Save as a new entry" saves them', async () => {
+  setFinance(FULL, 'finance: reset for ACC-R3-2');
+  const p = await accPage('#accounting');
+  try {
+    const dlg = await uncertainThenEdit(p);
+    const commits0 = commitsSoFar();
+    await dlg.getByRole('button', { name: 'Save as a new entry' }).click();
+    await p.getByText('Saved as L-0011: Notes app Plus, 30.00 DKK.').waitFor({ timeout: 15000 });
+    assert.equal(commitsSoFar(), commits0 + 1, 'one commit');
+    const ledger = ledgerNow();
+    assert.equal(ledger.split('\n').filter(l => /,Notes app,/.test(l)).length, 1, 'the first version once');
+    assert.match(ledger, /^L-0011,2026-12-20,expense,software,Notes app Plus,Example Notes,DK,30\.00,DKK,30\.00,0\.00,,none,,confirmed,ceo,$/m);
+  } finally { lose.left = 0; lose.after = null; await p.context().close(); }
+});
+
+await step('ACC-R3-2 (R-9): ... or "Discard" drops the edits, and nothing more is written', async () => {
+  setFinance(FULL, 'finance: reset for ACC-R3-2');
+  const p = await accPage('#accounting');
+  try {
+    const dlg = await uncertainThenEdit(p);
+    const commits0 = commitsSoFar();
+    await dlg.getByRole('button', { name: 'Discard', exact: true }).click();
+    await dlg.waitFor({ state: 'hidden', timeout: 10000 });
+    await p.waitForTimeout(500);
+    assert.equal(commitsSoFar(), commits0, 'nothing written');
+    assert.equal(ledgerNow().split('\n').filter(l => /,Notes app,/.test(l)).length, 1);
+    assert.doesNotMatch(ledgerNow(), /Notes app Plus/);
+  } finally { lose.left = 0; lose.after = null; await p.context().close(); }
 });
 
 // ---------- Navigation (TH-2-11..2-14) ----------
