@@ -552,16 +552,98 @@ export function neverSkipped(step, workflowId, skip) {
   return (skip.never_kinds || []).includes(step.kind) || (step.agents || []).some(a => (skip.never_agents || []).includes(a));
 }
 
-// Mirrors Factory's scripts/workflows.py _skip_rule_errors: a step that is never skipped keeps no `when` condition.
+// Mirrors Factory's scripts/workflows.py (MIN_NEVER_KINDS ... ALLOWED_PATH_EXCEPTIONS, _path_exception_errors,
+// _skip_rule_errors): the same checks, messages and order.
+const MIN_NEVER_KINDS = ['gate', 'ceo', 'chief', 'workflow'];
+const MIN_NEVER_AGENTS = ['test-engineer', 'test-auditor', 'code-reviewer', 'compliance-officer', 'clinical-safety-reviewer'];
+const EVERY_STORY_AGENTS = ['test-engineer', 'test-auditor', 'code-reviewer'];
+// The only path exception allowed (CEO decision 2026-12-25, lean testing): the light path skips the test audit when
+// scripts/story-path.py says so. Exactly this step, this one agent and this condition.
+export const LIGHT_PATH_WHEN = 'the story is on the full path: scripts/story-path.py --story prints full (the story is not size S, '
+  + 'or app source, user-visible text, or a security- or safety-relevant file changed)';
+const ALLOWED_PATH_EXCEPTIONS = new Map([[JSON.stringify(['build-story', 'audit', 'test-auditor']), LIGHT_PATH_WHEN]]);
+const isDict = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+// Python's repr() of the values a key can hold, for the same message as workflows.py.
+function pyRepr(v) {
+  if (v === undefined || v === null) return 'None';
+  if (v === true) return 'True';
+  if (v === false) return 'False';
+  if (typeof v === 'number') return Number.isInteger(v) ? String(v) : String(v);
+  if (typeof v === 'string') {
+    const q = v.includes("'") && !v.includes('"') ? '"' : "'";
+    const body = v.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t');
+    return q + (q === "'" ? body.replace(/'/g, "\\'") : body) + q;
+  }
+  if (Array.isArray(v)) return `[${v.map(pyRepr).join(', ')}]`;
+  return `{${Object.entries(v).map(([k, x]) => `${pyRepr(k)}: ${pyRepr(x)}`).join(', ')}}`;
+}
+const pyStr = v => (v === undefined ? '' : v === null ? 'None' : v === true ? 'True' : v === false ? 'False' : typeof v === 'string' ? v : pyRepr(v));
+const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// The path exceptions in skip_rules, checked against the one allowed: { errors, allowed: Map('workflow\u0000step' → exception) }.
+function pathExceptions(skip) {
+  const errors = [], allowed = new Map();
+  const list = 'path_exceptions' in skip ? skip.path_exceptions : [];
+  if (!Array.isArray(list)) return { errors: ['skip_rules: path_exceptions must be a list.'], allowed };
+  for (const e of list) {
+    const key = isDict(e) ? [e.workflow ?? null, e.step ?? null, e.agent ?? null] : null;
+    const k = key && JSON.stringify(key);
+    if (!key || !ALLOWED_PATH_EXCEPTIONS.has(k)) {
+      errors.push(`skip_rules: path exception ${key ? `(${key.map(pyRepr).join(', ')})` : 'None'} is not allowed. Only the light path's test audit `
+        + '(build-story › audit, test-auditor) may be an exception (CEO decision 2026-12-25).');
+    } else if (e.when !== ALLOWED_PATH_EXCEPTIONS.get(k)) {
+      errors.push(`skip_rules: the light path's condition must be exactly: ${ALLOWED_PATH_EXCEPTIONS.get(k)}`);
+    } else allowed.set(`${key[0]}\u0000${key[1]}`, e);
+  }
+  return { errors, allowed };
+}
+
 function skipRuleErrors(workflows, skip, known) {
-  if (!skip) return [];
+  if (!isDict(skip)) return ['company/workflow-rules.json: skip_rules is missing; it protects the steps that are never skipped.'];
   const errors = [];
   if (skip.steward && !(skip.steward in known)) errors.push(`skip_rules: the resource steward '${skip.steward}' is not an agent in company/org.json.`);
+  const facts = new Set((skip.fact_conditions || []).map(f => `${f.workflow}\u0000${f.step}`));
+  const neverKinds = new Set(skip.never_kinds || []), neverAgents = new Set(skip.never_agents || []);
+  const missing = [...new Set([...MIN_NEVER_KINDS.filter(k => !neverKinds.has(k)), ...MIN_NEVER_AGENTS.filter(a => !neverAgents.has(a))])].sort();
+  for (const m of missing) errors.push(`skip_rules: '${m}' must stay protected (never_kinds or never_agents); it can't be removed.`);
+  const { errors: exceptionErrors, allowed } = pathExceptions(skip);
+  errors.push(...exceptionErrors);
   for (const w of workflows) for (const s of w.steps || []) {
-    if (!String(s.when ?? '').trim() || !neverSkipped(s, w.id, skip)) continue;
-    errors.push(`${w.id} › ${s.id}: this step is never skipped, so it can't have a 'when' condition (the project-manager may skip steps that have one). ${skip.why || ''}`.trimEnd());
+    const key = `${w.id}\u0000${s.id}`, where = `${pyStr(w.id ?? null)} › ${pyStr(s.id ?? null)}`;
+    const agents = new Set(s.agents || []);
+    const every = [...agents].filter(a => EVERY_STORY_AGENTS.includes(a)).sort();
+    if (facts.has(key) && every.length) errors.push(`${where}: ${every.join(', ')} take part in every story (rule 4), so this step can't be a fact condition.`);
+    if (!pyStr(s.when).trim()) continue;
+    if (allowed.has(key)) {
+      const e = allowed.get(key);
+      if (s.kind !== 'agents' || !sameValue(s.agents ?? null, [e.agent]) || s.when !== e.when) {
+        errors.push(`${where}: the light-path exception covers only ${e.agent} alone, with exactly the condition in skip_rules path_exceptions.`);
+      }
+      continue;
+    }
+    if (facts.has(key)) continue;
+    if (neverKinds.has(s.kind) || (s.agents || []).some(a => neverAgents.has(a))) {
+      errors.push(`${where}: this step is never skipped, so it can't have a 'when' condition (the project-manager may skip steps that have one). ${skip.why || ''}`.trimEnd());
+    }
   }
   return errors;
+}
+
+// The note under "Only do it if…" in the step editor: null, or { text, warn }.
+const LIGHT_NOTE = 'Skipped only on the light path: a script decides from the story\'s changes, never the project manager. Keep this condition exactly as it is.';
+const NEVER_NOTE = 'The project manager may skip steps that have a condition. This step is never skipped: tests, reviews, audits, compliance, gates and your approvals.';
+export function stepSkipNote(step, workflowId, skip) {
+  if (!isDict(skip)) return null;
+  const when = pyStr(step.when).trim();
+  const e = pathExceptions(skip).allowed.get(`${workflowId}\u0000${step.id}`);
+  if (e) {
+    const exact = step.kind === 'agents' && sameValue(step.agents ?? null, [e.agent]) && step.when === e.when;
+    if (!when) return { text: `${LIGHT_NOTE} Without it, the test audit runs on every story.`, warn: false };
+    return exact ? { text: LIGHT_NOTE, warn: false }
+      : { text: `${LIGHT_NOTE} It was changed: the workflows can’t be saved unless ${e.agent} is the only agent and the condition is exactly: ${e.when}`, warn: true };
+  }
+  if (!neverSkipped(step, workflowId, skip)) return null;
+  return when ? { text: `${NEVER_NOTE} Leave this empty: the workflows can’t be saved with a condition here.`, warn: true } : { text: NEVER_NOTE, warn: false };
 }
 
 function workflowCycles(byId) {
