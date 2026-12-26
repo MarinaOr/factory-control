@@ -378,13 +378,13 @@ test('KPI-4-1: an unknown resource steward is an error', RULES, () => {
   assert.match(errors[0], /resource-wizard/);
 });
 
-test('KPI-4-1: with no skip_rules nothing changes', RULES, () => {
+// Changed by PE-6 (Factory PR #42): workflows.py now refuses rules without skip_rules, and so does the app.
+test('KPI-4-1 / PE-6: with no skip_rules the rules are refused, as in workflows.py', RULES, () => {
   const { data, rules, org } = realRules();
   delete rules.skip_rules;
-  const [, gate] = stepWhere(data, s => s.kind === 'gate');
-  gate.when = 'whenever';
-  assert.deepEqual(pythonValidate(data, rules, org), [], 'fixture check');
-  assert.deepEqual(model.validateWorkflows(data, rules, org), []);
+  const py = pythonValidate(data, rules, org);
+  assert.deepEqual(py, ['company/workflow-rules.json: skip_rules is missing; it protects the steps that are never skipped.'], 'fixture check');
+  assert.deepEqual(model.validateWorkflows(data, rules, org), py);
 });
 
 // ---------- KPI-5-3 release files ----------
