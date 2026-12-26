@@ -4,7 +4,7 @@ import {
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, whereNote, isSessionBranch, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
-  answerTitle, answerSent, answerRequest, andList, neverSkipped, validateModes, agentModel, MODEL_LABEL,
+  answerTitle, answerSent, answerRequest, andList, stepSkipNote, validateModes, agentModel, MODEL_LABEL,
   parseQuestions, parseDecisions, questionBoard
 } from './model.js';
 import { parseReport, qualitySummary, ownerIds, FINDING_CATEGORIES } from './quality.js';
@@ -3014,10 +3014,10 @@ function stepDialog(w, index, insertAt) {
     const x = draft();
     preview.textContent = describeStep(x, agentsOf(org), w.steps, state.wf.workflows);
     // skip_rules: the project manager may skip a step with a condition, so steps it never skips keep none.
-    const never = neverSkipped(x, w.id, rules.skip_rules);
-    skipNote.hidden = !never;
-    skipNote.classList.toggle('warn', !!(never && f.when.value.trim()));
-    skipNote.textContent = never ? `The project manager may skip steps that have a condition. This step is never skipped: tests, reviews, audits, compliance, gates and your approvals.${f.when.value.trim() ? ' Leave this empty: the workflows can’t be saved with a condition here.' : ''}` : '';
+    const note = stepSkipNote(x, w.id, rules.skip_rules);
+    skipNote.hidden = !note;
+    skipNote.classList.toggle('warn', Boolean(note?.warn));
+    skipNote.textContent = note ? note.text : '';
   };
   openDialog(close => [
     el('h2', {}, editing ? `Edit “${s.name}”` : `Add a step to ${w.name}`),
