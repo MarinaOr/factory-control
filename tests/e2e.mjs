@@ -1008,7 +1008,12 @@ await step('workflows: architecture, swimlanes and who works with whom', async (
   await page.screenshot({ path: join(SHOTS, 'workflows.png'), fullPage: true });
 });
 
+// build-story's name and steps as Factory has them today (they change: UX-first added ux-spec, the fast track renames it).
+const buildStory = () => JSON.parse(textAt('main', 'company/workflows.json')).workflows.find(w => w.id === 'build-story');
+
 await step('edit a workflow: change agents, add a step; rules block a bad change', async () => {
+  const storyBefore = buildStory().steps.map(s => s.id);
+  assert.ok(storyBefore.indexOf('red') >= 0 && storyBefore.indexOf('green') === storyBefore.indexOf('red') + 1, `fixture check: green follows red in ${storyBefore.join(', ')}`);
   await page.getByText('How to read and change a workflow').click();
   // MF-8-4: the guide explains each kind of step in plain words (this assertion used to be a bare count()).
   await page.locator('details.guide').getByText('The team waits for you.', { exact: false }).waitFor();
@@ -1032,11 +1037,14 @@ await step('edit a workflow: change agents, add a step; rules block a bad change
   await row('Quick UX sketch').waitFor();
   await page.getByText('Unsaved changes to the workflows').waitFor();
   // A change that breaks a rule: code before tests.
-  await page.getByRole('button', { name: 'Build one story (TDD loop)', exact: true }).click();
+  await page.getByRole('button', { name: buildStory().name, exact: true }).click();
   await row('Red: failing tests').getByRole('button', { name: 'Move Red: failing tests down' }).click();
-  // The rule's wording lists the steps from Factory's workflow-rules.json (Factory adds steps over time), so compute it.
-  const order = JSON.parse(textAt('main', 'company/workflow-rules.json')).order.find(o => o.workflow === 'build-story').steps;
-  await page.getByText(`keep ${order.join(' → ')} in this order`, { exact: false }).waitFor();
+  // Each of Factory's order rules with red before green is now broken; their wording lists the steps from
+  // workflow-rules.json (Factory adds steps over time), so compute it.
+  const orders = JSON.parse(textAt('main', 'company/workflow-rules.json')).order
+    .filter(o => o.workflow === 'build-story' && o.steps.includes('red') && o.steps.indexOf('red') < o.steps.indexOf('green'));
+  assert.ok(orders.length, 'fixture check: a rule keeps tests before code');
+  for (const o of orders) await page.getByText(`keep ${o.steps.join(' → ')} in this order`, { exact: false }).first().waitFor();
   assert.ok(await page.locator('.unsaved').getByRole('button', { name: 'Save' }).isDisabled(), 'cannot save while a rule is broken');
   await page.screenshot({ path: join(SHOTS, 'workflow-rule-broken.png') });
   await row('Red: failing tests').getByRole('button', { name: 'Move Red: failing tests up' }).click();
@@ -1048,7 +1056,7 @@ await step('edit a workflow: change agents, add a step; rules block a bad change
   const discover = saved.workflows.find(w => w.id === 'discover');
   assert.deepEqual(discover.steps[0].agents, ['product-owner', 'market-analyst']);
   assert.deepEqual([discover.steps[1].id, discover.steps[1].agents], ['quick-ux-sketch', ['ux-designer']]);
-  assert.deepEqual(saved.workflows.find(w => w.id === 'build-story').steps.map(s => s.id).slice(0, 2), ['red', 'green']);
+  assert.deepEqual(saved.workflows.find(w => w.id === 'build-story').steps.map(s => s.id), storyBefore, 'moved down and back up: build-story is as it was');
 });
 
 await step('KPI-4-2: the step editor explains why a never-skipped step cannot have a condition', async () => {
@@ -1058,7 +1066,7 @@ await step('KPI-4-2: the step editor explains why a never-skipped step cannot ha
   if (entered) await page.getByRole('button', { name: 'Edit workflows' }).click();
   const dialog = page.getByRole('dialog');
   try {
-    await page.getByRole('button', { name: 'Build one story (TDD loop)', exact: true }).click();
+    await page.getByRole('button', { name: buildStory().name, exact: true }).click();
     const row = name => page.locator('.srow', { has: page.locator('.sname', { hasText: name }) });
     await row('Red: failing tests').getByRole('button', { name: 'Edit' }).click();
     await dialog.getByLabel(/^Only do it if/).fill('the story is tiny');
@@ -2578,7 +2586,7 @@ await step('phone layout', async () => {
   await phone.screenshot({ path: join(SHOTS, 'phone-projects.png') });
   await phone.locator('#tabs').getByRole('button', { name: 'More', exact: true }).click();
   await phone.locator('#more-menu').getByRole('link', { name: /^Workflows\b/ }).click();
-  await phone.getByRole('button', { name: 'Build one story (TDD loop)', exact: true }).click();
+  await phone.getByRole('button', { name: buildStory().name, exact: true }).click();
   await phone.locator('.who-inline', { hasText: 'Test Engineer' }).first().waitFor();
   const wide = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   assert.ok(wide <= 0, `workflows: no sideways scrolling (overflow ${wide}px)`);
