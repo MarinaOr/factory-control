@@ -2471,7 +2471,7 @@ await step('QQ-R2-4: a question the team went ahead on by assumption is open, ma
   }
 });
 
-await step('TH-2-13 / ACC-5-3: from 900px all ten sections show in one row, with no More', async () => {
+await step('TH-2-13 / ACC-5-3 / PL-2: from 900px all eleven sections show in one row, with no More', async () => {
   const wide = await newPage({ viewport: { width: 900, height: 800 } });
   try {
     await wide.goto(URL0);
@@ -2480,7 +2480,7 @@ await step('TH-2-13 / ACC-5-3: from 900px all ten sections show in one row, with
     await wide.getByRole('heading', { name: /^Stage 1 of 5/ }).waitFor();
     const tabs = await wide.evaluate(() => [...document.querySelectorAll('#tabs a, #tabs button')].filter(n => !n.closest('#more-menu') && n.checkVisibility())
       .map(n => /^[A-Za-z]+/.exec(n.textContent.trim())[0]));
-    assert.deepEqual(tabs, ['Overview', 'Questions', 'Projects', 'Team', 'Quality', 'KPIs', 'Accounting', 'Organisation', 'Workflows', 'Settings']);
+    assert.deepEqual(tabs, ['Overview', 'Questions', 'Projects', 'Team', 'Quality', 'KPIs', 'Plan', 'Accounting', 'Organisation', 'Workflows', 'Settings']);
     const over = await wide.evaluate(() => { const t = document.getElementById('tabs'); return t.scrollWidth - t.clientWidth; });
     assert.ok(over <= 0, `the tab row fits at 900px (overflow ${over}px)`);
     const tops = await wide.evaluate(() => new Set([...document.querySelectorAll('#tabs a')].filter(n => !n.closest('#more-menu')).filter(n => n.checkVisibility()).map(n => Math.round(n.getBoundingClientRect().top))).size);
@@ -2522,8 +2522,8 @@ await step('TH-2-12 / TH-2-14 / QS-3-1: on a phone, five equal tabs and a More m
     await more.click();
     assert.equal(await isOpen(), true, 'More opens the menu');
     const links = menu.getByRole('link');
-    assert.equal(await links.count(), 6);
-    const help = { Quality: 'Tests done and problems found', KPIs: 'Speed, cost and savings', Accounting: 'Money in and out, tax', Organisation: 'Departments and agents, on or off',
+    assert.equal(await links.count(), 7);
+    const help = { Quality: 'Tests done and problems found', KPIs: 'Speed, cost and savings', Plan: 'When apps are ready, and Actions minutes', Accounting: 'Money in and out, tax', Organisation: 'Departments and agents, on or off',
       Workflows: 'Who does what, and when', Settings: 'GitHub connection' };
     for (const [name, line] of Object.entries(help)) {
       const l = menu.getByRole('link', { name: new RegExp(`^${name}\\b`) });
