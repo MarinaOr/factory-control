@@ -802,3 +802,79 @@ export function agentModel(markdown) {
 }
 export const MODEL_LABEL = { opus: 'Opus (strongest)', sonnet: 'Sonnet', haiku: 'Haiku (light)', inherit: 'Same as your session' };
 
+
+// ---------- Report a problem (RP-2..RP-4) ----------
+// The CEO reports a problem with an app's early preview. It becomes a GitHub issue with these labels; never the
+// command label, which starts a paid run on GitHub Actions.
+export const REPORT_LABEL = 'alpha-report';
+export const SEVERITIES = ['critical', 'major', 'minor'];
+const REPORT_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+export function reportTitle({ product, wrong }) {
+  const first = String(wrong ?? '').split(/\r?\n|\r/).map(l => l.trim()).find(Boolean) || '';
+  const summary = first.length > 60 ? `${first.slice(0, 59)}…` : first;
+  return `[report] ${product}: ${summary}`;
+}
+
+// An unknown severity throws: a report is never filed under a guessed severity.
+export function reportLabels({ slug, severity }) {
+  if (!SEVERITIES.includes(severity)) throw new Error(`Unknown severity '${severity}': use critical, major or minor.`);
+  return [REPORT_LABEL, `app:${slug}`, `severity:${severity}`];
+}
+
+export function reportBody({ product, slug, version, doing, wrong, severity, screenshotUrl, date }) {
+  const v = String(version ?? '').trim();
+  return [
+    `**App:** ${product} (\`${slug}\`)`,
+    `**Preview version:** ${v || 'not given'}`,
+    `**Severity:** ${severity}`,
+    '', '### What I was doing', '', String(doing ?? ''),
+    '', '### What went wrong', '', String(wrong ?? ''),
+    ...(screenshotUrl ? ['', '### Screenshot', '', `![screenshot](${screenshotUrl})`] : []),
+    '', `_Reported from Factory Control by the CEO on ${date}._`
+  ].join('\n');
+}
+
+// RP-3: where a screenshot is stored on the factory-reports branch; nothing can point outside reports/<slug>/.
+export function screenshotPath(slug, date, rand) {
+  if (!REPORT_SLUG_RE.test(String(slug ?? ''))) throw new Error(`'${slug}' is not a product slug.`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date ?? ''))) throw new Error(`'${date}' is not a date like 2026-12-31.`);
+  if (!/^[0-9a-z]{6}$/.test(String(rand ?? ''))) throw new Error(`'${rand}' is not 6 base36 characters.`);
+  return `reports/${slug}/${date}-${rand}.jpg`;
+}
+export const REPORTS_BRANCH = 'factory-reports';
+export const screenshotUrl = (owner, repo, path) => `https://github.com/${owner}/${repo}/blob/${REPORTS_BRANCH}/${path}?raw=true`;
+
+// RP-4: an app's reports, open first (critical, major, minor; newest first), then closed ones, newest first.
+// comments: { issueNumber: [{ body }] } for the issues whose comments were read. name: the app's name, so the title's
+// "[report] <name>: " prefix is removed exactly (without it: up to the first ": ").
+export function parseReports(issues, slug, comments = {}, name = null) {
+  const prefix = name ? `[report] ${name}: ` : null;
+  const shortTitle = t => (prefix && t.startsWith(prefix) ? t.slice(prefix.length) : prefix ? t : t.replace(/^\[report\] .*?: /, ''));
+  const names = i => (i.labels || []).map(l => (typeof l === 'string' ? l : l?.name));
+  const out = (issues || []).filter(i => !i.pull_request && names(i).includes(REPORT_LABEL) && names(i).includes(`app:${slug}`)).map(i => {
+    const sev = names(i).map(n => /^severity:(.+)$/.exec(n || '')?.[1]).find(s => SEVERITIES.includes(s)) || 'major';
+    let fixedIn = null;
+    if (i.state === 'closed') {
+      for (const c of comments[i.number] || []) {
+        const m = /Fixed in\s+(\S+)/.exec(String(c?.body ?? ''));
+        if (m) fixedIn = m[1].replace(/[.,;:)]+$/, '');
+      }
+    }
+    return { number: i.number, title: shortTitle(String(i.title || '')), severity: sev,
+      state: i.state !== 'closed' ? 'open' : fixedIn ? 'fixed' : 'closed', fixedIn, date: String(i.created_at || '').slice(0, 10), url: i.html_url };
+  });
+  const rank = r => (r.state === 'open' ? SEVERITIES.indexOf(r.severity) : 3);
+  return out.sort((a, b) => rank(a) - rank(b) || b.date.localeCompare(a.date) || b.number - a.number);
+}
+// RP-4: the number of open reports of each app, for the Overview.
+export function openReportCounts(issues) {
+  const counts = new Map();
+  for (const i of issues || []) {
+    if (i.pull_request || i.state === 'closed') continue;
+    const names = (i.labels || []).map(l => (typeof l === 'string' ? l : l?.name));
+    if (!names.includes(REPORT_LABEL)) continue;
+    for (const n of names) { const m = /^app:(.+)$/.exec(n || ''); if (m) counts.set(m[1], (counts.get(m[1]) || 0) + 1); }
+  }
+  return counts;
+}
