@@ -17,6 +17,7 @@
 //     "[report] <name>: " prefix; date is created_at's YYYY-MM-DD; url is html_url.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 const model = await import('../js/model.js');
 const fn = name => (...args) => {
@@ -212,4 +213,90 @@ test('RP-4: the input is not changed', () => {
   const before = JSON.stringify(issues);
   parseReports(issues, 'tidy-tasks', { 2: [{ body: 'Fixed in 0.1.0-preview.1' }] });
   assert.equal(JSON.stringify(issues), before);
+});
+
+// ---------- R-3 (review): openReportCounts, and the screenshot branch (js/github.js) ----------
+// openReportCounts(issues) → Map of slug → the number of open reports (alpha-report and app:<slug>; pull requests and
+// closed issues don't count). GitHub.ensureBranch(name, from = 'main') and GitHub.putFile(path, base64, message, branch),
+// checked with a recording fake of the GitHub API behind fetch (fetch is not the unit under test).
+const openReportCounts = fn('openReportCounts');
+
+test('R-3 / RP-4: openReportCounts counts only open reports, per app', () => {
+  const issues = [
+    issue(1), issue(2, { severity: 'critical' }), issue(3, { state: 'closed' }),
+    issue(4, { slug: 'budget-buddy', name: 'Budget Buddy' }), issue(5, { slug: 'budget-buddy', name: 'Budget Buddy', state: 'closed' }),
+    issue(6, { slug: 'recipe-planner', name: 'Recipe Planner', state: 'closed' }),
+    issue(7, { labels: ['app:tidy-tasks', 'severity:major'] }), // not a report
+    issue(8, { labels: ['factory-command'] }),
+    { ...issue(9), pull_request: { url: 'https://api.github.com/repos/o/Factory/pulls/9' } } // a pull request is not a report
+  ];
+  const counts = openReportCounts(issues);
+  assert.ok(counts instanceof Map);
+  assert.deepEqual([...counts].sort(), [['budget-buddy', 1], ['tidy-tasks', 2]], 'only open ones; an app with only closed reports has none');
+  assert.equal(counts.get('recipe-planner') ?? 0, 0);
+  assert.equal(openReportCounts([]).size, 0);
+  assert.equal(openReportCounts([issue(1, { state: 'closed' }), issue(2, { state: 'closed', slug: 'budget-buddy' })]).size, 0, 'all fixed or closed: nothing to show');
+});
+
+const { GitHub } = await import('../js/github.js');
+const REPORTS = 'factory-reports';
+// A recording fake: routes[`${method} ${path}`] → [status, json] or a list of them (one per call, the last repeats).
+function fakeApi(routes) {
+  const calls = [], seen = {};
+  globalThis.fetch = async (url, init = {}) => {
+    const path = new URL(url).pathname.replace('/repos/o/Factory', ''), method = init.method || 'GET', key = `${method} ${decodeURIComponent(path)}`;
+    calls.push({ method, path: decodeURIComponent(path), body: init.body ? JSON.parse(init.body) : null });
+    let r = routes[key] || [404, { message: `no route ${key}` }];
+    if (Array.isArray(r[0])) { const n = seen[key] = (seen[key] || 0) + 1; r = r[Math.min(n, r.length) - 1]; }
+    return new Response(JSON.stringify(r[1]), { status: r[0], headers: { 'Content-Type': 'application/json' } });
+  };
+  return calls;
+}
+const gh = () => new GitHub({ token: 'github_pat_TEST', owner: 'o', repo: 'Factory' });
+async function withFetch(fn) { const saved = globalThis.fetch; try { return await fn(); } finally { globalThis.fetch = saved; } }
+const writes = calls => calls.filter(c => c.method !== 'GET');
+
+test('R-3 / RP-3: ensureBranch leaves an existing factory-reports branch alone', () => withFetch(async () => {
+  const calls = fakeApi({ [`GET /git/ref/heads/${REPORTS}`]: [200, { object: { sha: 'r1' } }] });
+  await gh().ensureBranch(REPORTS);
+  assert.deepEqual(writes(calls), [], 'nothing is written');
+}));
+
+test('R-3 / RP-3: a missing factory-reports branch (404) is created from main\'s head', () => withFetch(async () => {
+  const calls = fakeApi({ [`GET /git/ref/heads/${REPORTS}`]: [404, { message: 'Not Found' }], 'GET /git/ref/heads/main': [200, { object: { sha: 'm1' } }],
+    'POST /git/refs': [201, { ref: `refs/heads/${REPORTS}`, object: { sha: 'm1' } }] });
+  await gh().ensureBranch(REPORTS);
+  assert.deepEqual(writes(calls), [{ method: 'POST', path: '/git/refs', body: { ref: `refs/heads/${REPORTS}`, sha: 'm1' } }]);
+  assert.ok(!writes(calls).some(c => /main/.test(c.path) || /main/.test(c.body?.ref || '')), 'main is only read');
+}));
+
+test('R-3 / RP-3: when someone else creates the branch at the same moment (422), ensureBranch is fine with it', () => withFetch(async () => {
+  const calls = fakeApi({ [`GET /git/ref/heads/${REPORTS}`]: [404, { message: 'Not Found' }], 'GET /git/ref/heads/main': [200, { object: { sha: 'm1' } }],
+    'POST /git/refs': [422, { message: 'Reference already exists' }] });
+  await gh().ensureBranch(REPORTS);
+  assert.equal(writes(calls).length, 1, 'one try');
+}));
+
+test('R-3 / RP-3: other errors are not hidden', () => withFetch(async () => {
+  fakeApi({ [`GET /git/ref/heads/${REPORTS}`]: [403, { message: 'Resource not accessible by personal access token' }] });
+  await assert.rejects(gh().ensureBranch(REPORTS), e => e.status === 403);
+  fakeApi({ [`GET /git/ref/heads/${REPORTS}`]: [404, { message: 'Not Found' }], 'GET /git/ref/heads/main': [200, { object: { sha: 'm1' } }],
+    'POST /git/refs': [403, { message: 'Resource not accessible by personal access token' }] });
+  await assert.rejects(gh().ensureBranch(REPORTS), e => e.status === 403);
+}));
+
+test('R-3 / RP-3: putFile writes the screenshot with the contents API on factory-reports', () => withFetch(async () => {
+  const path = screenshotPath('tidy-tasks', '2026-12-31', 'a1b2c3');
+  const calls = fakeApi({ [`PUT /contents/${path}`]: [201, { content: { path }, commit: { sha: 'r2' } }] });
+  await gh().putFile(path, 'AAEC', 'report screenshot for tidy-tasks', REPORTS);
+  assert.deepEqual(calls, [{ method: 'PUT', path: `/contents/${path}`, body: { message: 'report screenshot for tidy-tasks', content: 'AAEC', branch: REPORTS } }]);
+}));
+
+test('R-3 / RP-3: the app stores report screenshots on factory-reports, never main', () => {
+  assert.equal(model.REPORTS_BRANCH, REPORTS);
+  const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  const ensures = [...app.matchAll(/\.ensureBranch\(([^)]*)\)/g)].map(m => m[1].trim()), puts = [...app.matchAll(/\.putFile\(([^;]*)\);/g)].map(m => m[1]);
+  assert.ok(ensures.length && puts.length, 'fixture check: the app calls both');
+  assert.deepEqual([...new Set(ensures)], ['REPORTS_BRANCH'], 'ensureBranch only for the reports branch');
+  for (const p of puts) assert.match(p, /,\s*REPORTS_BRANCH\s*\)?\s*$/, `putFile on the reports branch: ${p}`);
 });
