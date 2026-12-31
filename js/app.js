@@ -13,7 +13,7 @@ import { parseLedger, parseSubscriptions, currentPlans, planChanges, parseTaxRul
 import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from './modes.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
-import { parsePlan, scenarios, ganttRows, monthTotals, milestoneTable, nextMilestone, budgetOf, extraUsd, dayNumber, dateOfDay, PRICE_PER_MINUTE } from './plan.js';
+import { parsePlan, scenarios, ganttRows, monthTotals, milestoneTable, nextMilestone, dropList, nextDrop, budgetOf, extraUsd, dayNumber, dateOfDay, PRICE_PER_MINUTE } from './plan.js';
 import { parseRuns, changesFrom, storyKpis, parseResources, summarise, formatCount, formatMinutes, formatHours, formatPercent, formatCost, kindName } from './kpi.js';
 
 // ---------- small helpers ----------
@@ -2729,7 +2729,7 @@ function moneyCard() {
 // ---------- Plan: when the apps will be ready, and where the Actions minutes go ----------
 // company/plan.json on main, written by the project manager. Read once per load of the company, like the accounts.
 const PLAN_PATH = 'company/plan.json';
-const GATE_NAME = { G3: 'G3', alpha: 'Internal alpha', G4: 'G4', G5: 'G5' };
+const GATE_NAME = { preview: 'First preview', G3: 'G3', alpha: 'Internal alpha', G4: 'G4', G5: 'G5' };
 const SCENARIO_NAME = { fast: 'Fast track', current: 'Current process' };
 const KIND_NAME = { build: 'Build', harden: 'Harden', gate: 'Gate', alpha: 'Alpha', testing: 'Testing', launch: 'Launch', preview: 'Early version', done: 'Done' };
 const scenarioName = s => SCENARIO_NAME[s] || s;
@@ -2766,16 +2766,18 @@ function milestonesSection(plan, shown) {
   const rows = milestoneTable(plan).map(r => el('tr', {}, el('th', { scope: 'row' }, r.app), el('td', {}, GATE_NAME[r.gate]),
     shown.map(s => el('td', {}, r[s] ? estimateText(r[s]) : '—'))));
   return el('section', { class: 'section' }, el('h2', {}, 'Milestones'),
-    el('p', { class: 'muted small' }, 'G3: internal release. Internal alpha: an early version for you to try. G4: external testing. G5: launch. The range is the earliest and latest likely date.'),
+    el('p', { class: 'muted small' }, 'First preview: the first time you can see and try the app. G3: internal release. Internal alpha: an early version for you to try. G4: external testing. G5: launch. The range is the earliest and latest likely date.'),
     rows.length ? table(['App', 'Milestone', ...shown.map(scenarioName)], rows) : el('p', { class: 'muted' }, 'No milestones in the plan.'));
 }
 
 // The Gantt chart: a lane per app, a bar per task, gates as diamonds. Drawn with the DOM; it scrolls sideways on phones.
 function ganttSection(plan, scenario) {
   const g = ganttRows(plan, scenario);
+  const drops = dropList(plan, scenario, today());
   const head = [el('h2', {}, 'When the work happens')];
   if (!g.from) return el('section', { class: 'section' }, ...head, el('p', { class: 'muted' }, 'No tasks in this scenario.'));
-  const marks = g.rows.flatMap(r => r.milestones).flatMap(m => [m.date, m.earliest, m.latest]).filter(Boolean).map(dayNumber);
+  const marks = [...g.rows.flatMap(r => r.milestones).flatMap(m => [m.date, m.earliest, m.latest]), ...drops.filter(x => g.rows.some(r => r.slug === x.slug)).map(x => x.date)]
+    .filter(Boolean).map(dayNumber);
   const startD = Math.min(dayNumber(g.from), ...marks), endD = Math.max(dayNumber(g.to), ...marks);
   // Whole months, so the grid starts and ends on a month line.
   const first = dayNumber(`${dateOfDay(startD).slice(0, 8)}01`);
@@ -2798,8 +2800,11 @@ function ganttSection(plan, scenario) {
       r.milestones.flatMap(m => {
         const day = dayNumber(m.date), tip = `${r.name} ${GATE_NAME[m.gate]}: ${estimateText(m)}`;
         return [m.earliest && m.latest ? el('span', { class: 'grange', style: `left:${at(dayNumber(m.earliest))};width:${span(dayNumber(m.latest) - dayNumber(m.earliest) + 1)}`, title: tip }) : null,
-          el('span', { class: 'gdiamond', style: `left:${at(day + 0.5)}`, title: tip }, el('span', {}, m.gate))];
-      })),
+          el('span', { class: 'gdiamond', style: `left:${at(day + 0.5)}`, title: tip }, el('span', {}, m.gate === 'preview' ? 'Preview' : m.gate))];
+      }),
+      // PL-3: the test drops, the moments worth installing a new version.
+      drops.filter(x => x.slug === r.slug).map(x => el('span', { class: `gdrop${x.next ? ' next' : ''}`, style: `left:${at(dayNumber(x.date) + 0.5)}`,
+        title: `${r.name} ${x.name}: ~${shortDay(x.date)}${x.features.length ? ` · ${x.features.join(', ')}` : ''}` }))),
     r.tasks.map(t => {
       const day = dayNumber(t.start), left = (day - first) / total, right = (day - first + t.days) / total;
       const tip = `${t.label}: ${rangeText(t.start, t.end)}${t.minutes ? ` · ${minutesText(t.minutes)} of Actions` : ''}`;
@@ -2812,13 +2817,40 @@ function ganttSection(plan, scenario) {
   const scroller = el('div', { class: 'ganttwrap' }, chart);
   const kinds = [...new Set(g.rows.flatMap(r => r.tasks.map(t => t.kind)))];
   const legend = el('div', { class: 'legend small' }, kinds.map(k => el('span', {}, el('span', { class: `swatch k-${k}` }), ` ${KIND_NAME[k]}`)),
-    el('span', {}, el('span', { class: 'swatch gdia' }), ' Milestone (shaded: likely range)'), el('span', {}, '⏱ Actions minutes'));
+    el('span', {}, el('span', { class: 'swatch gdia' }), ' Milestone (shaded: likely range)'),
+    drops.length ? el('span', {}, el('span', { class: 'swatch gdropsw' }), ' Test drop (to install)') : null, el('span', {}, '⏱ Actions minutes'));
   const rows = g.rows.flatMap(r => r.tasks.map(t => el('tr', {}, el('th', { scope: 'row' }, r.name), el('td', {}, t.label), el('td', {}, KIND_NAME[t.kind]),
     el('td', {}, rangeText(t.start, t.end)), el('td', {}, t.days === 1 ? '1 day' : `${t.days} days`), el('td', {}, t.minutes ? minutesText(t.minutes) : '—'))));
   return el('section', { class: 'section' }, ...head,
     el('figure', { class: 'chart' }, legend, scroller, el('p', { class: 'muted small swipehint' }, 'Swipe to see later months'),
       el('figcaption', { class: 'small' }, `${scenarioName(scenario)}: ${rangeText(g.from, g.to)}.`)),
     el('details', {}, el('summary', {}, 'The tasks'), table(['App', 'Task', 'Kind', 'Dates', 'Length', 'Actions minutes'], rows)));
+}
+
+// PL-3: when each app can first be seen, and the drops worth installing to try a few features at a time.
+function installSection(plan, scenario) {
+  const now = today();
+  const drops = dropList(plan, scenario, now);
+  const apps = [...new Map(plan.apps.filter(a => (a.scenario || 'current') === scenario || (a.drops || []).some(x => x.scenario === scenario)
+    || (a.milestones || []).some(m => m.gate === 'preview' && m.scenario === scenario)).map(a => [a.slug, a.name || a.slug])).entries()];
+  const preview = slug => milestoneTable(plan).find(r => r.slug === slug && r.gate === 'preview')?.[scenario] || null;
+  const cards = apps.map(([slug, name]) => {
+    const mine = drops.filter(x => x.slug === slug), first = preview(slug);
+    if (!mine.length && !first) return null;
+    return el('div', { class: 'card installcard' },
+      el('h3', {}, name),
+      el('p', {}, el('b', {}, 'First preview: '), first ? `${estimateText(first)}${first.date < now ? ' (already out)' : ''}` : 'not estimated yet'),
+      mine.length ? el('ol', { class: 'drops' }, mine.map(x => el('li', { class: `drop${x.next ? ' next' : ''}${x.date < now ? ' past' : ''}` },
+        el('div', {}, el('b', {}, `${x.name} — ~${shortDay(x.date)}`), x.next ? el('span', { class: 'pill acc' }, 'Next to install') : null,
+          x.date < now ? el('span', { class: 'pill quiet' }, 'Out') : null),
+        x.features.length ? el('p', { class: 'small' }, `What's new: ${x.features.join(', ')}.`) : null,
+        x.what_to_test.length ? el('p', { class: 'small' }, `Try: ${x.what_to_test.join('; ')}.`) : null,
+        x.minutes ? el('p', { class: 'muted small' }, `⏱ about ${minutesText(x.minutes)} of Actions`) : null)))
+        : el('p', { class: 'muted small' }, 'No test drops planned yet.'));
+  }).filter(Boolean);
+  return el('section', { class: 'section' }, el('h2', {}, 'When to install'),
+    el('p', { class: 'muted small' }, 'Install the app when it is first ready to see, then again at each drop: a few features at a time, so you test small groups instead of everything at once.'),
+    cards.length ? el('div', { class: 'installs' }, cards) : el('p', { class: 'muted' }, 'The plan has no first preview or test drops for this scenario yet.'));
 }
 
 // Actions minutes per month against the included minutes and the target.
@@ -2900,6 +2932,7 @@ function viewPlan(params) {
       for (const b of switcher.children) b.setAttribute('aria-pressed', String(b.dataset.scenario === scenario));
       body.replaceChildren(
         milestonesSection(plan, all.filter(s => s === 'fast' || s === 'current')),
+        installSection(plan, scenario),
         ganttSection(plan, scenario),
         minutesSection(plan, scenario),
         el('div', { class: 'planlists' },
@@ -2919,10 +2952,16 @@ function viewPlan(params) {
   return el('div', { class: 'plan' }, el('h1', {}, 'Plan'), intro, switcher, body);
 }
 
-// The Overview's one line: the next milestone, when there is a plan.
+// The Overview's one line: the next drop to install, else the next milestone, when there is a plan.
 function planLine() {
   const line = el('a', { class: 'card planline', href: '#plan', hidden: true });
   setTimeout(() => loadPlan().then(v => {
+    const drop = v.plan && nextDrop(v.plan, today());
+    if (drop) {
+      line.replaceChildren(el('b', {}, 'Next install: '), `${drop.app} ${drop.name} ~${shortDay(drop.date)} (${scenarioName(drop.scenario).toLowerCase()})`, el('span', { class: 'muted small' }, ' · See the plan'));
+      line.hidden = false;
+      return;
+    }
     const next = v.plan && nextMilestone(v.plan, today());
     if (!next) return;
     line.replaceChildren(el('b', {}, 'Next milestone: '), `${next.app} ${GATE_NAME[next.gate]} ~${shortDay(next.date)} (${scenarioName(next.scenario).toLowerCase()})`, el('span', { class: 'muted small' }, ' · See the plan'));
@@ -3391,7 +3430,7 @@ async function saveWorkflows(button) {
 }
 
 // ---------- routing ----------
-const MORE_TABS = ['quality', 'kpis', 'accounting', 'organisation', 'workflows', 'settings'];
+const MORE_TABS = ['quality', 'kpis', 'plan', 'accounting', 'organisation', 'workflows', 'settings'];
 async function route() {
   const hash = location.hash.slice(1) || 'overview';
   const tab = hash.startsWith('thread-') ? 'team' : /^(product-|video-|doc\?|company-docs$|board$)/.test(hash) ? 'projects' : hash.split('?')[0];

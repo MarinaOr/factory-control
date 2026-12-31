@@ -2,7 +2,8 @@
 // Day maths is by calendar date (days since 1970-01-01 in UTC), so a time zone or a summer-time change never shifts it.
 
 export const TASK_KINDS = ['build', 'harden', 'gate', 'alpha', 'testing', 'launch', 'preview', 'done'];
-export const GATES = ['G3', 'alpha', 'G4', 'G5'];
+// preview: the first time the CEO can see the app (PL-3).
+export const GATES = ['preview', 'G3', 'alpha', 'G4', 'G5'];
 export const SCENARIO_ORDER = ['fast', 'current'];
 export const DEFAULT_BUDGET = { included_minutes: 3000, target_minutes: 2700, monthly_usd_limit: 4 };
 
@@ -61,6 +62,14 @@ export function parsePlan(text) {
       checkDate(t.end, `The end of task "${id}" of ${name}`);
       if (dayNumber(t.end) < dayNumber(t.start)) throw new Error(`Task "${id}" of ${name} ends (${t.end}) before it starts (${t.start}).`);
       if (t.minutes !== undefined && !(typeof t.minutes === 'number' && t.minutes >= 0)) throw new Error(`Task "${id}" of ${name} has minutes that are not a number: "${t.minutes}".`);
+    });
+    // PL-3: test drops, the moments worth installing a new version to try a few features.
+    listOf(app.drops, `The drops of ${name}`).forEach((d, j) => {
+      if (!isObject(d)) throw new Error(`Drop ${j + 1} of ${name} is not an object.`);
+      if (typeof d.name !== 'string' || !d.name.trim()) throw new Error(`Drop ${j + 1} of ${name}${typeof d.date === 'string' && d.date ? ` (${d.date})` : ''} has no name.`);
+      checkDate(d.date, `The date of drop "${d.name}" of ${name}`);
+      for (const f of ['stories', 'features', 'what_to_test']) listOf(d[f], `The ${f.replace(/_/g, ' ')} of drop "${d.name}" of ${name}`);
+      if (d.minutes !== undefined && !(typeof d.minutes === 'number' && d.minutes >= 0)) throw new Error(`Drop "${d.name}" of ${name} has minutes that are not a number: "${d.minutes}".`);
     });
   });
   listOf(plan.minutes_by_month, 'minutes_by_month').forEach((m, i) => {
@@ -126,7 +135,7 @@ export function monthTotals(plan, scenario) {
     .sort((a, b) => a.month.localeCompare(b.month));
 }
 
-// One row per app and gate: { slug, app, gate, current, fast }, apps in file order, gates G3, alpha, G4, G5.
+// One row per app and gate: { slug, app, gate, current, fast }, apps in file order, gates preview, G3, alpha, G4, G5.
 export function milestoneTable(plan) {
   const slugs = [...new Set(plan.apps.map(a => a.slug))];
   return slugs.flatMap(slug => {
@@ -153,3 +162,26 @@ export function nextMilestone(plan, today) {
 // What minutes over the included ones would cost, in dollars, at a price per minute.
 export const PRICE_PER_MINUTE = 0.008;
 export const extraUsd = (total, included) => Math.max(0, total - included) * PRICE_PER_MINUTE;
+
+// PL-3: the drops of a scenario, by date (then file order). next: each app's first drop dated today or later.
+const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+export function dropList(plan, scenario, today = localToday()) {
+  let order = 0;
+  const list = plan.apps.flatMap(a => (a.drops || []).map(d => ({ d, a, i: order++ })))
+    .filter(({ d, a }) => (d.scenario || appScenario(a)) === scenario)
+    .sort((x, y) => x.d.date.localeCompare(y.d.date) || x.i - y.i)
+    .map(({ d, a }) => ({ app: a.name || a.slug, slug: a.slug, date: d.date, name: d.name, features: [...(d.features || [])],
+      what_to_test: [...(d.what_to_test || [])], minutes: d.minutes || 0, next: false }));
+  const seen = new Set();
+  for (const x of list) if (x.date >= today && !seen.has(x.slug)) { x.next = true; seen.add(x.slug); }
+  return list;
+}
+
+// The next drop to install, in the first scenario that has one: { app, name, date, scenario } or null.
+export function nextDrop(plan, today) {
+  for (const scenario of scenarios(plan)) {
+    const next = dropList(plan, scenario, today).find(x => x.next);
+    if (next) return { app: next.app, name: next.name, date: next.date, scenario };
+  }
+  return null;
+}

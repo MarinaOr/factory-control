@@ -27,6 +27,9 @@ const WRITTEN_WHEN = {
   'CHANGELOG.md': t => /^##\s*\[\d/m.test(t), // a released version, not just [Unreleased]
   'docs/decisions.md': t => /^-\s*Q-\d+/m.test(t), // a decision line
   'docs/traceability.md': t => t.includes('AC-'), // it names an acceptance criterion
+  // The design system: the template's style directions are empty and its choice is an italic placeholder
+  // ("_A or B, CEO, YYYY-MM-DD_"); written once a direction is chosen and the directions are filled in.
+  'docs/ux/design-system.md': t => /^\*\*Chosen:\*\*[ \t]*(?!_)\S/m.test(t) && /^\|\s*Keywords[^|\n]*\|[ \t]*[^|\s]/m.test(t),
   // A video's brief and script (paths relative to studio/<slug>/): the template leaves every field and hook empty,
   // or shows an italic example ("_e.g. Instagram Reels_").
   'brief.md': t => /^\s*-\s*\*\*[^*\n]+:\*\*[ \t]*(?!_)\S/m.test(t),
