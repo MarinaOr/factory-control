@@ -13,6 +13,7 @@ import { parseLedger, parseSubscriptions, currentPlans, planChanges, parseTaxRul
 import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from './modes.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
+import { parsePlan, scenarios, ganttRows, monthTotals, milestoneTable, nextMilestone, budgetOf, extraUsd, dayNumber, dateOfDay, PRICE_PER_MINUTE } from './plan.js';
 import { parseRuns, changesFrom, storyKpis, parseResources, summarise, formatCount, formatMinutes, formatHours, formatPercent, formatCost, kindName } from './kpi.js';
 
 // ---------- small helpers ----------
@@ -75,7 +76,7 @@ const state = {
   cfg: loadCfg(), gh: null, data: null, loading: null,
   org: null, orgDirty: false, newFiles: {}, orgAsks: [], activity: new Map(), boardFilter: 'all', boardNext: false, typeFilter: 'all',
   wf: null, wfDirty: false, wfSel: 'product', wfEdit: false, wfAgent: 'developer', wfErrors: [],
-  kpi: null, kpiPeriod: '30', acc: null, accF: null, accBy: 'type', accNew: null, quality: null, qlProduct: '', qlType: '', qlSev: '', qlStatus: '', qSearch: '', qShowAll: false
+  kpi: null, kpiPeriod: '30', plan: null, acc: null, accF: null, accBy: 'type', accNew: null, quality: null, qlProduct: '', qlType: '', qlSev: '', qlStatus: '', qSearch: '', qShowAll: false
 };
 
 function loadCfg() { try { return JSON.parse(localStorage.getItem(CFG_KEY)) || {}; } catch { return {}; } }
@@ -252,6 +253,7 @@ function viewOverview() {
     el('section', { class: 'section' },
       el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : 'Nothing is waiting for you'),
       ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')])),
+    planLine(),
     portfolio(),
     el('section', { class: 'section duo' }, performanceCard(), qualityCard(), moneyCard()),
     el('p', { class: 'muted', style: 'margin-top:32px;max-width:62ch' }, s.meaning, ' Includes products still on their branches.'),
@@ -2724,6 +2726,211 @@ function moneyCard() {
   return card;
 }
 
+// ---------- Plan: when the apps will be ready, and where the Actions minutes go ----------
+// company/plan.json on main, written by the project manager. Read once per load of the company, like the accounts.
+const PLAN_PATH = 'company/plan.json';
+const GATE_NAME = { G3: 'G3', alpha: 'Internal alpha', G4: 'G4', G5: 'G5' };
+const SCENARIO_NAME = { fast: 'Fast track', current: 'Current process' };
+const KIND_NAME = { build: 'Build', harden: 'Harden', gate: 'Gate', alpha: 'Alpha', testing: 'Testing', launch: 'Launch', preview: 'Early version', done: 'Done' };
+const scenarioName = s => SCENARIO_NAME[s] || s;
+const minutesText = n => `${Math.round(n).toLocaleString('en-US')} min`;
+const usdText = n => `$${n.toFixed(2)}`;
+
+async function readPlan(gh) {
+  let file;
+  try { file = await gh.file(PLAN_PATH); } catch (e) { if (e.status === 404) return { missing: true }; throw e; }
+  try { return { plan: parsePlan(file.text) }; } catch (e) { return { problem: e.message }; }
+}
+function loadPlan() {
+  const d = state.data;
+  if (state.plan?.data === d) return state.plan.promise;
+  const promise = readPlan(state.gh);
+  state.plan = { data: d, promise, value: null };
+  const mine = state.plan;
+  promise.then(v => { mine.value = v; }, () => { if (state.plan === mine) state.plan = null; }); // a failed read is tried again
+  return promise;
+}
+
+// "3 Feb", with the year when it is not this year.
+function shortDay(iso, withYear = iso.slice(0, 4) !== today().slice(0, 4)) {
+  const [y, m, day] = iso.split('-').map(Number);
+  return `${day} ${MONTHS[m - 1]}${withYear ? ` ${y}` : ''}`;
+}
+// "~3 Feb (27 Jan–10 Feb)"
+function estimateText(m) {
+  const range = m.earliest && m.latest ? ` (${shortDay(m.earliest, false)}–${shortDay(m.latest, false)})` : '';
+  return `~${shortDay(m.date)}${range}`;
+}
+
+function milestonesSection(plan, shown) {
+  const rows = milestoneTable(plan).map(r => el('tr', {}, el('th', { scope: 'row' }, r.app), el('td', {}, GATE_NAME[r.gate]),
+    shown.map(s => el('td', {}, r[s] ? estimateText(r[s]) : '—'))));
+  return el('section', { class: 'section' }, el('h2', {}, 'Milestones'),
+    el('p', { class: 'muted small' }, 'G3: internal release. Internal alpha: an early version for you to try. G4: external testing. G5: launch. The range is the earliest and latest likely date.'),
+    rows.length ? table(['App', 'Milestone', ...shown.map(scenarioName)], rows) : el('p', { class: 'muted' }, 'No milestones in the plan.'));
+}
+
+// The Gantt chart: a lane per app, a bar per task, gates as diamonds. Drawn with the DOM; it scrolls sideways on phones.
+function ganttSection(plan, scenario) {
+  const g = ganttRows(plan, scenario);
+  const head = [el('h2', {}, 'When the work happens')];
+  if (!g.from) return el('section', { class: 'section' }, ...head, el('p', { class: 'muted' }, 'No tasks in this scenario.'));
+  const marks = g.rows.flatMap(r => r.milestones).flatMap(m => [m.date, m.earliest, m.latest]).filter(Boolean).map(dayNumber);
+  const startD = Math.min(dayNumber(g.from), ...marks), endD = Math.max(dayNumber(g.to), ...marks);
+  // Whole months, so the grid starts and ends on a month line.
+  const first = dayNumber(`${dateOfDay(startD).slice(0, 8)}01`);
+  const endMonth = new Date(endD * 86400000), last = Date.UTC(endMonth.getUTCFullYear(), endMonth.getUTCMonth() + 1, 0) / 86400000;
+  const total = last - first + 1;
+  const at = day => `${((day - first) / total) * 100}%`;
+  const span = days => `${(days / total) * 100}%`;
+  const months = [];
+  for (let d = first; d <= last;) {
+    const dt = new Date(d * 86400000);
+    months.push({ day: d, label: `${MONTHS[dt.getUTCMonth()]}${dt.getUTCMonth() === 0 || d === first ? ` ${dt.getUTCFullYear()}` : ''}` });
+    d = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 1) / 86400000;
+  }
+  const now = dayNumber(today());
+  const grid = el('div', { class: 'ggrid' }, months.map(m => el('span', { class: 'gmonth', style: `left:${at(m.day)}` })),
+    now >= first && now <= last ? el('span', { class: 'gtoday', style: `left:${at(now)}` }, el('span', {}, 'Today')) : null);
+  const axis = el('div', { class: 'gaxis' }, months.map(m => el('span', { style: `left:${at(m.day)}` }, m.label)));
+  const lanes = g.rows.map(r => el('div', { class: 'glane' },
+    el('div', { class: 'ghead' }, el('b', {}, r.name),
+      r.milestones.flatMap(m => {
+        const day = dayNumber(m.date), tip = `${r.name} ${GATE_NAME[m.gate]}: ${estimateText(m)}`;
+        return [m.earliest && m.latest ? el('span', { class: 'grange', style: `left:${at(dayNumber(m.earliest))};width:${span(dayNumber(m.latest) - dayNumber(m.earliest) + 1)}`, title: tip }) : null,
+          el('span', { class: 'gdiamond', style: `left:${at(day + 0.5)}`, title: tip }, el('span', {}, m.gate))];
+      })),
+    r.tasks.map(t => {
+      const day = dayNumber(t.start), left = (day - first) / total, right = (day - first + t.days) / total;
+      const tip = `${t.label}: ${rangeText(t.start, t.end)}${t.minutes ? ` · ${minutesText(t.minutes)} of Actions` : ''}`;
+      const text = [t.label.toLowerCase() === KIND_NAME[t.kind].toLowerCase() ? t.label : `${KIND_NAME[t.kind]} · ${t.label}`, t.minutes > 0 ? el('span', { class: 'gmin' }, ` ⏱ ${minutesText(t.minutes)}`) : null];
+      return el('div', { class: 'gtask' },
+        el('span', { class: `gbar k-${t.kind}`, style: `left:${at(day)};width:${span(t.days)}`, title: tip }),
+        el('span', { class: 'glabel', style: left > 0.55 ? `right:${(1 - right) * 100}%;text-align:right` : `left:${left * 100}%`, title: tip }, text));
+    })));
+  const chart = el('div', { class: 'gantt', style: `--days:${total}`, 'aria-hidden': 'true' }, axis, el('div', { class: 'gbody' }, grid, lanes));
+  const scroller = el('div', { class: 'ganttwrap' }, chart);
+  const kinds = [...new Set(g.rows.flatMap(r => r.tasks.map(t => t.kind)))];
+  const legend = el('div', { class: 'legend small' }, kinds.map(k => el('span', {}, el('span', { class: `swatch k-${k}` }), ` ${KIND_NAME[k]}`)),
+    el('span', {}, el('span', { class: 'swatch gdia' }), ' Milestone (shaded: likely range)'), el('span', {}, '⏱ Actions minutes'));
+  const rows = g.rows.flatMap(r => r.tasks.map(t => el('tr', {}, el('th', { scope: 'row' }, r.name), el('td', {}, t.label), el('td', {}, KIND_NAME[t.kind]),
+    el('td', {}, rangeText(t.start, t.end)), el('td', {}, t.days === 1 ? '1 day' : `${t.days} days`), el('td', {}, t.minutes ? minutesText(t.minutes) : '—'))));
+  return el('section', { class: 'section' }, ...head,
+    el('figure', { class: 'chart' }, legend, scroller, el('p', { class: 'muted small swipehint' }, 'Swipe to see later months'),
+      el('figcaption', { class: 'small' }, `${scenarioName(scenario)}: ${rangeText(g.from, g.to)}.`)),
+    el('details', {}, el('summary', {}, 'The tasks'), table(['App', 'Task', 'Kind', 'Dates', 'Length', 'Actions minutes'], rows)));
+}
+
+// Actions minutes per month against the included minutes and the target.
+function minutesSection(plan, scenario) {
+  const months = monthTotals(plan, scenario), b = budgetOf(plan);
+  const head = [el('h2', {}, 'GitHub Actions minutes per month'),
+    el('p', { class: 'muted small' }, `Your plan includes ${minutesText(b.included_minutes)} a month; the target is ${minutesText(b.target_minutes)}, to keep a margin. ` +
+      `Minutes over the included ones are priced at $${PRICE_PER_MINUTE} a minute (an assumption: Linux runners). Your limit is $${b.monthly_usd_limit} a month.`)];
+  if (!months.length) return el('section', { class: 'section' }, ...head, el('p', { class: 'muted' }, 'No minutes estimated in this scenario.'));
+  const max = Math.max(b.included_minutes * 1.15, ...months.map(m => m.total));
+  const pctOf = v => `${(v / max) * 100}%`;
+  const plot = el('div', { class: 'minplot', 'aria-hidden': 'true' },
+    el('span', { class: 'mline included', style: `bottom:${pctOf(b.included_minutes)}` }, el('span', {}, `${b.included_minutes.toLocaleString('en-US')} included`)),
+    el('span', { class: 'mline target', style: `bottom:${pctOf(b.target_minutes)}` }, el('span', {}, `${b.target_minutes.toLocaleString('en-US')} target`)),
+    months.map(m => el('div', { class: 'mincol' },
+      el('div', { class: 'minbars' }, el('span', { class: `minbar${m.over ? ' over' : m.near ? ' near' : ''}`, style: `height:${pctOf(m.total)}`, title: `${monthText(m.month)}: ${minutesText(m.total)}` },
+        el('span', { class: 'minval' }, m.total.toLocaleString('en-US')))),
+      el('span', { class: 'minlabel' }, `${MONTHS[Number(m.month.slice(5, 7)) - 1]}${m.month.slice(5, 7) === '01' ? ` ${m.month.slice(2, 4)}` : ''}`))));
+  const over = months.filter(m => m.over).length, near = months.filter(m => m.near && !m.over).length;
+  const caption = over ? `${over} ${over === 1 ? 'month goes' : 'months go'} over the included minutes.`
+    : near ? `${near} ${near === 1 ? 'month goes' : 'months go'} over the target, but stays within the included minutes.` : 'Every month stays within the target.';
+  const names = Object.fromEntries(plan.apps.map(a => [a.slug, a.name || a.slug]));
+  const details = months.map(m => {
+    const extra = extraUsd(m.total, b.included_minutes);
+    const pill = m.over ? el('span', { class: 'pill bad' }, `Over the included minutes · ≈ ${usdText(extra)} if paid`)
+      : m.near ? el('span', { class: 'pill warn' }, 'Over the target') : el('span', { class: 'pill ok' }, 'Within the target');
+    const events = m.events.map(e => el('tr', {}, el('td', {}, shortDay(e.date)), el('td', {}, names[e.app] || e.app || '—'), el('td', {}, e.what || ''), el('td', {}, minutesText(e.minutes))));
+    return el('div', { class: `card minmonth${m.over ? ' over' : m.near ? ' near' : ''}` },
+      el('div', { class: 'spread' }, el('h3', {}, monthText(m.month)), el('b', { class: 'nums' }, minutesText(m.total))), el('div', {}, pill),
+      m.mismatch ? el('p', { class: 'warntext small' }, `The file says ${minutesText(m.fileTotal)}; its events add up to ${minutesText(m.total)}, which is shown.`) : null,
+      events.length ? table(['Date', 'App', 'What', 'Minutes'], events) : el('p', { class: 'muted small' }, 'No events listed for this month.'));
+  });
+  return el('section', { class: 'section' }, ...head,
+    el('figure', { class: 'chart' },
+      el('div', { class: 'legend small' }, el('span', {}, el('span', { class: 'swatch minbar' }), ' Within the target'), el('span', {}, el('span', { class: 'swatch minbar near' }), ' Over the target'),
+        el('span', {}, el('span', { class: 'swatch minbar over' }), ' Over the included minutes')),
+      el('div', { class: 'plotwrap' }, plot), el('figcaption', { class: 'small' }, caption)),
+    el('div', { class: 'minmonths' }, details));
+}
+
+function listSection(title, items, empty) {
+  const list = (Array.isArray(items) ? items : []).map(x => (typeof x === 'string' ? x : JSON.stringify(x)));
+  return el('section', { class: 'section' }, el('h2', {}, title),
+    list.length ? el('ul', { class: 'planlist' }, list.map(x => el('li', {}, x))) : el('p', { class: 'muted' }, empty));
+}
+
+const PLAN_REQUEST = 'Project manager: please write company/plan.json (the Plan screen in Factory Control): when each app reaches G3, ' +
+  'the internal alpha, G4 and G5, for the fast track and the current process, estimated from the delivery pace so far, and where GitHub Actions ' +
+  'minutes will be used each month and about how many (3,000 included a month, target 2,700, at most $4 a month).';
+async function askForPlan(button, problem) {
+  const issue = await sendCommand(problem ? '[factory] Fix the plan in company/plan.json' : '[factory] Plan: estimate when the apps will be ready',
+    problem ? `Project manager: company/plan.json could not be read by Factory Control: ${problem} Please fix it.` : PLAN_REQUEST, button);
+  if (issue) location.hash = `#thread-${issue.number}`;
+}
+
+function viewPlan(params) {
+  const d = state.data; if (!d) return needsSetup();
+  const intro = el('p', { class: 'muted lead' }, 'When the apps will be ready, and where GitHub Actions minutes will be used.');
+  const switcher = el('div', { class: 'chips', role: 'group', 'aria-label': 'Scenario' });
+  const body = el('div', {}, el('p', { class: 'muted pad', role: 'status' }, 'Reading the plan…'));
+  $('view').setAttribute('aria-busy', 'true');
+  const draw = v => {
+    $('view').removeAttribute('aria-busy');
+    if (v.missing) {
+      body.replaceChildren(el('div', { class: 'card notice' }, el('p', {}, 'No plan yet. Ask the project manager for one.'),
+        el('div', { class: 'row' }, el('button', { type: 'button', onclick: e => askForPlan(e.currentTarget) }, 'Ask the project manager'))));
+      return;
+    }
+    if (v.problem) {
+      body.replaceChildren(el('div', { class: 'card blocks', role: 'alert' }, el('h3', {}, 'The plan could not be read'), el('p', {}, v.problem),
+        el('div', { class: 'row' }, el('a', { href: ghBlob('main', PLAN_PATH), target: '_blank', rel: 'noopener' }, 'Open the file on GitHub'),
+          el('button', { class: 'ghost small', type: 'button', onclick: e => askForPlan(e.currentTarget, v.problem) }, 'Ask the project manager to fix it'))));
+      return;
+    }
+    const plan = v.plan, all = scenarios(plan);
+    let scenario = all.includes(params.get('scenario')) ? params.get('scenario') : all[0];
+    intro.textContent = `Estimated ${dayText(plan.as_of)} by the project manager, from the delivery pace so far.`;
+    const drawScenario = () => {
+      for (const b of switcher.children) b.setAttribute('aria-pressed', String(b.dataset.scenario === scenario));
+      body.replaceChildren(
+        milestonesSection(plan, all.filter(s => s === 'fast' || s === 'current')),
+        ganttSection(plan, scenario),
+        minutesSection(plan, scenario),
+        el('div', { class: 'planlists' },
+          listSection('Decisions for you', plan.decisions_for_ceo, 'Nothing to decide.'),
+          listSection('Risks', plan.risks, 'No risks listed.'),
+          listSection('Assumptions', plan.assumptions, 'No assumptions listed.')));
+    };
+    switcher.replaceChildren(...(all.length > 1 ? all.map(s => el('button', { type: 'button', 'data-scenario': s, onclick: () => {
+      scenario = s; replaceHash(`#plan?scenario=${s}`); drawScenario();
+    } }, scenarioName(s))) : []));
+    drawScenario();
+  };
+  loadPlan().then(draw, e => {
+    $('view').removeAttribute('aria-busy');
+    body.replaceChildren(el('p', { class: 'muted' }, `The plan could not be read. Press Refresh. (${errText(e)})`));
+  });
+  return el('div', { class: 'plan' }, el('h1', {}, 'Plan'), intro, switcher, body);
+}
+
+// The Overview's one line: the next milestone, when there is a plan.
+function planLine() {
+  const line = el('a', { class: 'card planline', href: '#plan', hidden: true });
+  setTimeout(() => loadPlan().then(v => {
+    const next = v.plan && nextMilestone(v.plan, today());
+    if (!next) return;
+    line.replaceChildren(el('b', {}, 'Next milestone: '), `${next.app} ${GATE_NAME[next.gate]} ~${shortDay(next.date)} (${scenarioName(next.scenario).toLowerCase()})`, el('span', { class: 'muted small' }, ' · See the plan'));
+    line.hidden = false;
+  }, () => {}), 0);
+  return line;
+}
+
 // ---------- Settings ----------
 function viewSettings() {
   const c = state.cfg;
@@ -3207,6 +3414,7 @@ async function route() {
     : hash === 'board' ? viewBoard()
     : tab === 'questions' ? viewQuestions(new URLSearchParams(hash.split('?')[1] || ''))
     : tab === 'accounting' ? viewAccounting(new URLSearchParams(hash.split('?')[1] || ''))
+    : tab === 'plan' ? viewPlan(new URLSearchParams(hash.split('?')[1] || ''))
     : (views[tab] || viewOverview)();
   view.replaceChildren(node);
 }

@@ -442,3 +442,53 @@ img.receiptimg{max-width:100%;height:auto;border:1px solid var(--line)}
 .tiles.five .tile .value{font-size:clamp(24px,2.4vw,32px)}
 button.linkish:hover:not(:disabled),button.linkish:active:not(:disabled){background:none;color:var(--acc)}
 a.dlbutton{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:var(--r);background:var(--acc);color:var(--on);font-weight:600;text-decoration:none}
+/* Plan: milestones, the Gantt chart and the Actions minutes per month */
+.planline{display:block;margin-top:16px;color:var(--ink);text-decoration:none}
+.planline:hover{background:var(--soft)}
+.plan>.chips{margin-bottom:8px}
+.ganttwrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--r)}
+.gantt{position:relative;min-width:max(100%,calc(var(--days) * 7px))}
+.gaxis{position:relative;height:26px;border-bottom:1px solid var(--line);background:var(--soft);font-size:12px;color:var(--mute)}
+.gaxis span{position:absolute;top:4px;padding-left:4px;white-space:nowrap}
+.gbody{position:relative}
+.ggrid{position:absolute;inset:0;pointer-events:none}
+.gmonth{position:absolute;top:0;bottom:0;border-left:1px solid var(--line)}
+.gtoday{position:absolute;top:0;bottom:0;border-left:2px dashed var(--acc);z-index:3}
+.gtoday span{position:absolute;top:2px;left:4px;padding:0 2px;font-size:11px;font-weight:600;color:var(--acc);background:var(--bg)}
+.glane{position:relative;padding:4px 0 8px;border-bottom:1px solid var(--line)}
+.glane:last-child{border-bottom:0}
+.ghead{position:relative;height:30px}
+.ghead b{position:sticky;left:0;z-index:2;display:inline-block;padding:4px 8px;font-size:14px;background:var(--bg)}
+.grange{position:absolute;top:9px;height:10px;border-radius:var(--r-pill);background:var(--tint)}
+.gdiamond{position:absolute;top:6px;z-index:1;display:flex;align-items:center;gap:4px;margin-left:-6px;font-size:11px;font-weight:700;white-space:nowrap}
+.gdiamond::before,.swatch.gdia{content:'';display:inline-block;width:10px;height:10px;background:var(--ink);transform:rotate(45deg)}
+.gtask{position:relative;height:36px}
+.gbar{position:absolute;bottom:4px;height:14px;min-width:4px;border-radius:3px}
+.glabel{position:absolute;top:1px;padding:0 2px;font-size:12px;white-space:nowrap;color:var(--ink)}
+.gmin{color:var(--mute);font-variant-numeric:tabular-nums}
+.k-build{background:var(--acc)}
+.k-harden{background:var(--out)}
+.k-gate{background:var(--ink)}
+.k-alpha{background:var(--warn)}
+.k-testing{background:var(--ok)}
+.k-launch{background:repeating-linear-gradient(135deg,var(--acc-strong) 0 4px,var(--tint) 4px 6px);border:1px solid var(--acc-strong)}
+.k-preview{background:var(--edge)}
+.k-done{background:var(--line);border:1px solid var(--edge)}
+.minplot{position:relative;display:flex;gap:12px;align-items:flex-end;height:200px;margin:18px 0 26px;padding:0 120px 0 8px;border-bottom:1px solid var(--line);min-width:max-content}
+.mline{position:absolute;left:0;right:0;z-index:1;border-top:2px dashed var(--bad);pointer-events:none}
+.mline.target{border-top-color:var(--warn)}
+.mline span{position:absolute;right:0;bottom:2px;padding:0 4px;font-size:11px;color:var(--mute);background:var(--bg)}
+.mincol{position:relative;flex:0 0 44px;height:100%;display:flex;justify-content:center}
+.minbars{display:flex;align-items:flex-end;height:100%}
+.minbar{position:relative;display:block;width:28px;min-height:2px;border-radius:3px 3px 0 0;background:var(--acc)}
+.minbar.near{background:var(--warn)}
+.minbar.over{background:var(--bad)}
+.minval{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);font-size:11px;color:var(--ink);white-space:nowrap;font-variant-numeric:tabular-nums}
+.minlabel{position:absolute;bottom:-22px;font-size:12px;color:var(--mute);white-space:nowrap}
+.minmonths{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))}
+.minmonth.near{border-left:4px solid var(--warn)}
+.minmonth.over{border-left:4px solid var(--bad)}
+.minmonth .nums{font-variant-numeric:tabular-nums}
+.planlists{display:grid;gap:0 32px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:900px){.planlists{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.planlist{margin:0;padding-left:20px;display:grid;gap:6px}
