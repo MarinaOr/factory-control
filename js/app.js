@@ -102,7 +102,7 @@ async function load() {
     optional('company/workflows.json'),
     optional('company/workflow-rules.json'),
     optional('company/modes.json'),
-    gh.reports(REPORT_LABEL).catch(() => []) // RP-4: every app's problem reports, in one call
+    gh.reports(REPORT_LABEL).catch(e => ({ problem: errText(e) })) // RP-4: every app's problem reports, in one call
   ]);
   const scan = branches.filter(b => BRANCH_RE.test(b.name)).slice(0, 40);
   sync.textContent = `Scanning ${scan.length} branches…`;
@@ -172,7 +172,8 @@ async function load() {
     proposals, products: productList.sort((a, b) => a.name.localeCompare(b.name)), videos: videoList,
     pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date(), companyDocs, agentFiles,
     workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null,
-    modesSha: modesFile.sha, reports: (Array.isArray(reports) ? reports : []).filter(i => !i.pull_request)
+    modesSha: modesFile.sha, reports: (Array.isArray(reports) ? reports : []).filter(i => !i.pull_request),
+    reportsProblem: Array.isArray(reports) ? null : reports.problem
   };
   const modes = modesOf(modesFile.text, data.org);
   data.modesFile = modes.data || null; data.modesProblem = modes.problem || null;
@@ -259,7 +260,7 @@ function viewOverview() {
     el('p', { style: 'margin-top:10px' }, el('a', { class: 'pill modepill', href: '#organisation', title: 'Which departments are on: change it on the Organisation page' },
       `Mode: ${modeOfOrg(d.org, modeList(d))?.name || 'Custom'}`)),
     el('section', { class: 'section' },
-      el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : 'Nothing is waiting for you'),
+      el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : reportRows.length ? 'For your attention' : 'Nothing is waiting for you'),
       ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')]), ...reportRows),
     portfolio(),
     el('section', { class: 'section duo' }, performanceCard(), qualityCard(), moneyCard()),
@@ -1197,7 +1198,7 @@ async function uploadScreenshot(slug, blob) {
 }
 
 function reportDialog(p) {
-  let shot = null;
+  let shot = null, uploaded = null; // uploaded: { blob, url } once the screenshot is stored, reused on a retry
   const doing = el('textarea', { id: 'rp-doing', style: 'min-height:90px', placeholder: 'e.g. Adding a task with a due date, then pressing Save.' });
   const wrong = el('textarea', { id: 'rp-wrong', style: 'min-height:90px', placeholder: 'e.g. The task disappeared. It came back after a reload.' });
   const version = el('input', { id: 'rp-version', autocomplete: 'off', placeholder: 'shown on the preview\'s marker, e.g. 0.3.0-preview.12' });
@@ -1238,13 +1239,14 @@ function reportDialog(p) {
     let url = null, shotFailed = false;
     try {
       const labels = reportLabels({ slug: p.slug, severity: sv });
-      if (shot) { try { url = await uploadScreenshot(p.slug, shot); } catch { shotFailed = true; } }
+      if (shot && uploaded?.blob === shot) url = uploaded.url;
+      else if (shot) { try { url = await uploadScreenshot(p.slug, shot); uploaded = { blob: shot, url }; } catch { shotFailed = true; } }
       await state.gh.ensureLabel(REPORT_LABEL, '5319e7', 'A problem the CEO found in an early preview (Factory Control)');
       await state.gh.ensureLabel(`app:${p.slug}`, 'c5def5', `Reports about ${p.name}`);
       await state.gh.ensureLabel(`severity:${sv}`, SEVERITY_COLOR[sv], SEVERITY_HELP[sv]);
       const issue = await state.gh.createIssue(reportTitle({ product: p.name, wrong: wrong.value }),
         reportBody({ product: p.name, slug: p.slug, version: version.value, doing: doing.value, wrong: wrong.value, severity: sv, screenshotUrl: url, date: today() }), labels);
-      if (state.data) state.data.reports = [issue, ...(state.data.reports || [])];
+      if (state.data && !state.data.reportsProblem) state.data.reports = [issue, ...(state.data.reports || [])];
       close();
       toast(`Reported as #${issue.number}. The team checks reports before each story.${shotFailed ? ' The screenshot could not be attached.' : ''}`, shotFailed);
       if (location.hash === `#product-${encodeURIComponent(p.slug)}`) route();
@@ -1260,7 +1262,8 @@ function reportDialog(p) {
 function reportsSection(p) {
   const list = el('div', { class: 'stack', style: 'gap:8px' });
   const draw = comments => {
-    const reports = parseReports(state.data?.reports || [], p.slug, comments);
+    if (state.data?.reportsProblem) { list.replaceChildren(el('p', { class: 'bad' }, `Could not read the problem reports: ${state.data.reportsProblem}`)); return; }
+    const reports = parseReports(state.data?.reports || [], p.slug, comments, p.name);
     if (!reports.length) { list.replaceChildren(el('p', { class: 'muted' }, 'No reports yet. Use "Report a problem" when something in the preview is wrong.')); return; }
     list.replaceChildren(...reports.map(r => el('div', { class: 'item' },
       el('div', { class: 'what' }, el('span', { class: SEVERITY_PILL[r.severity] }, capital(r.severity)), ' ', el('b', {}, r.title),
@@ -1269,6 +1272,7 @@ function reportsSection(p) {
   };
   const closed = (state.data?.reports || []).filter(i => i.state === 'closed' && i.comments > 0
     && parseReports([i], p.slug).length);
+  if (state.data?.reportsProblem) closed.length = 0;
   state.reportComments ||= new Map();
   const known = () => Object.fromEntries(closed.map(i => [i.number, state.reportComments.get(`${i.number}:${i.comments}`)]).filter(([, c]) => c));
   draw(known());

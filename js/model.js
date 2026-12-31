@@ -819,8 +819,11 @@ export const REPORTS_BRANCH = 'factory-reports';
 export const screenshotUrl = (owner, repo, path) => `https://github.com/${owner}/${repo}/blob/${REPORTS_BRANCH}/${path}?raw=true`;
 
 // RP-4: an app's reports, open first (critical, major, minor; newest first), then closed ones, newest first.
-// comments: { issueNumber: [{ body }] } for the issues whose comments were read.
-export function parseReports(issues, slug, comments = {}) {
+// comments: { issueNumber: [{ body }] } for the issues whose comments were read. name: the app's name, so the title's
+// "[report] <name>: " prefix is removed exactly (without it: up to the first ": ").
+export function parseReports(issues, slug, comments = {}, name = null) {
+  const prefix = name ? `[report] ${name}: ` : null;
+  const shortTitle = t => (prefix && t.startsWith(prefix) ? t.slice(prefix.length) : prefix ? t : t.replace(/^\[report\] .*?: /, ''));
   const names = i => (i.labels || []).map(l => (typeof l === 'string' ? l : l?.name));
   const out = (issues || []).filter(i => !i.pull_request && names(i).includes(REPORT_LABEL) && names(i).includes(`app:${slug}`)).map(i => {
     const sev = names(i).map(n => /^severity:(.+)$/.exec(n || '')?.[1]).find(s => SEVERITIES.includes(s)) || 'major';
@@ -831,7 +834,7 @@ export function parseReports(issues, slug, comments = {}) {
         if (m) fixedIn = m[1].replace(/[.,;:)]+$/, '');
       }
     }
-    return { number: i.number, title: String(i.title || '').replace(/^\[report\][^:]*:\s*/, ''), severity: sev,
+    return { number: i.number, title: shortTitle(String(i.title || '')), severity: sev,
       state: i.state !== 'closed' ? 'open' : fixedIn ? 'fixed' : 'closed', fixedIn, date: String(i.created_at || '').slice(0, 10), url: i.html_url };
   });
   const rank = r => (r.state === 'open' ? SEVERITIES.indexOf(r.severity) : 3);
