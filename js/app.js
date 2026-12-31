@@ -4,7 +4,7 @@ import {
   parseStatus, storyStatus, pickNewest, companyStage, currentMode, isDeptActive, isMemberActive, phaseOf, videoPhase,
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, whereNote, isSessionBranch, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
-  answerTitle, answerSent, answerRequest, andList, stepSkipNote, validateModes, agentModel, MODEL_LABEL,
+  answerTitle, sentToast, answerSent, answerRequest, andList, stepSkipNote, validateModes, agentModel, MODEL_LABEL,
   parseQuestions, parseDecisions, questionBoard
 } from './model.js';
 import { parseReport, qualitySummary, ownerIds, FINDING_CATEGORIES } from './quality.js';
@@ -223,7 +223,7 @@ const stageInfo = d => (d.org.company_stages || []).find(s => s.n === d.stage) |
 async function postCommand(title, body) {
   await state.gh.ensureLabel(COMMAND_LABEL, '1d2bd8', 'A command from the CEO to the team (Factory Control)');
   const issue = await state.gh.createIssue(title, `${body}\n\n_Sent from Factory Control by the CEO on ${today()}._`, [COMMAND_LABEL]);
-  toast(`Sent to the team as #${issue.number}. The Chief of Staff starts in a minute.`);
+  toast(sentToast(title, issue.number));
   if (state.data) { state.data.commands.unshift(issue); state.data.waiting = waitingOf(state.data); }
   return issue;
 }
@@ -930,7 +930,7 @@ function answerDialog(p, q) {
     picks.length ? el('fieldset', { class: 'pick options' }, el('legend', {}, 'Pick an option'), picks) : null,
     el('label', {}, 'Your answer — pick an option above or write your own; you can add a reason.', text),
     error,
-    el('p', { class: 'muted small' }, 'The Chief of Staff writes it into the product’s decisions and continues the work.'),
+    el('p', { class: 'muted small' }, 'Your answer is saved for the team, free of charge. The team writes it into the product’s decisions at its next session.'),
     el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
       el('button', { type: 'button', onclick: async e => {
         if (!text.value.trim()) {
@@ -939,8 +939,7 @@ function answerDialog(p, q) {
         }
         const issue = await sendCommand(answerTitle(p.slug, q), answerRequest(p.slug, q, text.value, p.branch), e.currentTarget);
         if (!issue) return;
-        close(); $('dialog-form').replaceChildren();
-        toast(`Answer sent to the team (#${issue.number}).`);
+        close(); $('dialog-form').replaceChildren(); // postCommand's toast says the answer is saved
         state.activity.delete(p.slug); // its tasks change: the question no longer waits for you
         route();
       } }, 'Send answer'))
@@ -1058,7 +1057,7 @@ function viewQuestions(params) {
       group('q-open', 'Open — waiting for you', 'The team can\'t decide these without you. Questions that block the work come first.', open,
         product ? `No open questions for ${productName()}.` : `Nothing waits for you. ${plural(answeredTotal, 'question is', 'questions are')} answered.`,
         items => el('div', { class: 'qlist' }, items.map(questionCard))),
-      group('q-sent', 'Answer sent — the team will record it', 'You answered. The Chief of Staff writes it into the product\'s decisions on its next run.', sent,
+      group('q-sent', 'Answer sent — the team will record it', 'You answered. The team writes it into the product\'s decisions at its next session.', sent,
         'No answers on their way.', items => el('div', { class: 'qlist' }, items.map(questionCard))),
       group('q-done', 'Answered', 'Decided and recorded in the product\'s decisions.', done, 'No answered questions yet.',
         items => el('div', {}, el('ul', { class: 'qdonelist' }, shownDone.map(answeredRow)),

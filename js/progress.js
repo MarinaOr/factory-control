@@ -11,7 +11,8 @@ export const STAGE_WORKFLOW = {
   'external-testing': 'external-testing', 'awaiting-G5': 'readiness'
 };
 // Every workflow a product passes through, in order (for each department's inputs and outputs).
-export const PRODUCT_WORKFLOWS = ['discover', 'design', 'plan', 'build-story', 'release', 'internal-alpha', 'readiness', 'external-testing'];
+// harden: the hardening batch of the fast track (Factory's early-preview workflows), part of Build.
+export const PRODUCT_WORKFLOWS = ['discover', 'design', 'plan', 'build-story', 'harden', 'release', 'internal-alpha', 'readiness', 'external-testing'];
 
 export const CEO = { id: 'ceo', name: 'You (CEO)' };
 export const CHIEF = { id: 'chief', name: 'Chief of Staff' };
