@@ -12,6 +12,11 @@
 //   milestoneTable(plan) → [{ slug, app, gate, current, fast }]: apps in file order (an app listed twice is one app),
 //     each app's gates in the order G3, alpha, G4, G5 (only gates it has); current/fast are { date, earliest, latest }
 //     or null. A milestone's scenario is its own, else its app's.
+//   PL-3: gate 'preview' (the first time the CEO can see the app) comes first: preview, G3, alpha, G4, G5. An app may
+//     have drops ([{ scenario, date, name, stories, features, what_to_test, minutes }]); a drop's scenario is its own,
+//     else its app's. dropList(plan, scenario, today = today's date) → [{ app, slug, date, name, features,
+//     what_to_test, minutes, next }] sorted by date (then file order); features and what_to_test default to [],
+//     minutes to 0; next is true for each app's first drop dated today or later.
 // Day maths is by calendar date, whatever the time zone (run here in Europe/Copenhagen, across a DST change).
 process.env.TZ = 'Europe/Copenhagen';
 import { test } from 'node:test';
@@ -23,6 +28,7 @@ const fn = name => (...args) => {
   if (typeof plan[name] !== 'function') throw new Error(`js/plan.js does not export ${name}()`);
   return plan[name](...args);
 };
+const dropList = fn('dropList');
 const parsePlan = fn('parsePlan'), scenarios = fn('scenarios'), ganttRows = fn('ganttRows'), monthTotals = fn('monthTotals'), milestoneTable = fn('milestoneTable');
 
 const task = (id, start, end, kind = 'build', over = {}) => ({ id, label: `${id} work`, start, end, kind, depends_on: [], minutes: 0, ...over });
@@ -224,5 +230,93 @@ test('PL-1: the functions do not change the plan', () => {
   const p = parsePlan(text());
   const before = JSON.stringify(p);
   scenarios(p); ganttRows(p, 'current'); ganttRows(p, 'fast'); monthTotals(p, 'current'); monthTotals(p, 'fast'); milestoneTable(p);
+  assert.equal(JSON.stringify(p), before);
+});
+
+// ---------- PL-3 first preview and test drops ----------
+
+const DROPS = () => {
+  const p = PLAN();
+  p.apps[0].milestones.push({ gate: 'preview', scenario: 'current', date: '2027-01-29', earliest: '2027-01-28', latest: '2027-02-02' });
+  p.apps[2].milestones.push({ gate: 'preview', date: '2027-01-07', earliest: '2027-01-06', latest: '2027-01-09' });
+  p.apps[0].drops = [
+    { scenario: 'current', date: '2027-02-10', name: 'Drop 2 · Sharing', stories: ['STORY-004'], features: ['Share a list'], what_to_test: ['Invite a flatmate'], minutes: 60 },
+    { scenario: 'current', date: '2027-01-29', name: 'Drop 1 · The list', stories: ['STORY-001', 'STORY-002'], features: ['Add a task', 'Tick it off'], what_to_test: ['Add three tasks'], minutes: 90 }
+  ];
+  p.apps[1].drops = [{ date: '2027-03-29', name: 'Drop 1 · Budgets', features: ['Set a budget'] }]; // no scenario: its app's (current)
+  p.apps[2].drops = [
+    { scenario: 'fast', date: '2027-01-07', name: 'Drop 1 · The list', features: ['Add a task'], what_to_test: ['Add a task'], minutes: 20 },
+    { date: '2027-01-14', name: 'Drop 2 · Reminders', features: ['Remind me'], what_to_test: ['Set a reminder for tomorrow'], minutes: 30 }
+  ];
+  p.apps[3].drops = [{ scenario: 'fast', date: '2027-01-14', name: 'Drop 1 · Recipes', features: ['Save a recipe'], what_to_test: ['Save two recipes'], minutes: 45 }];
+  return p;
+};
+
+test('PL-3: parsePlan accepts preview milestones and drops; drops are optional', () => {
+  const p = parsePlan(text(DROPS()));
+  assert.equal(p.apps[0].drops.length, 2);
+  assert.ok(p.apps[0].milestones.some(m => m.gate === 'preview'));
+  assert.doesNotThrow(() => parsePlan(text()), 'no drops at all');
+  assert.doesNotThrow(() => parsePlan(changed(q => { q.apps[0].drops = []; })), 'an empty list');
+});
+
+test('PL-3: parsePlan refuses a drop without a date or a name, naming it', () => {
+  const without = (field, i = 0) => { const p = DROPS(); delete p.apps[0].drops[i][field]; return text(p); };
+  refuses(without('date'), /Drop 2 · Sharing/, 'no date: the drop by its name');
+  refuses(without('date'), /date/i);
+  refuses(without('name', 1), /Tidy Tasks/, 'no name: the app');
+  refuses(without('name', 1), /name/i);
+  refuses(without('name', 1), /2027-01-29|drop 2\b|2nd|second/i, 'and which drop (its date or number)');
+  refuses((() => { const p = DROPS(); p.apps[3].drops[0].date = '14 Jan'; return text(p); })(), /14 Jan/, 'a bad date');
+  refuses((() => { const p = DROPS(); p.apps[3].drops[0].name = '   '; return text(p); })(), /Recipe Planner/, 'a blank name');
+  refuses(changed(q => { q.apps[0].drops = { name: 'Drop 1' }; }), /drops/i, 'drops that is not a list');
+});
+
+test('PL-3: milestoneTable puts the first preview first: preview, G3, alpha, G4, G5', () => {
+  const rows = milestoneTable(parsePlan(text(DROPS())));
+  assert.deepEqual(rows.map(r => [r.slug, r.gate]), [['tidy-tasks', 'preview'], ['tidy-tasks', 'G3'], ['tidy-tasks', 'alpha'], ['tidy-tasks', 'G4'],
+    ['budget-buddy', 'alpha'], ['budget-buddy', 'G5'], ['recipe-planner', 'G3']]);
+  const preview = rows[0];
+  assert.deepEqual(preview.current, { date: '2027-01-29', earliest: '2027-01-28', latest: '2027-02-02' });
+  assert.deepEqual(preview.fast, { date: '2027-01-07', earliest: '2027-01-06', latest: '2027-01-09' }, 'the fast one takes its app\'s scenario');
+});
+
+test('PL-3: dropList gives the drops of one scenario, sorted by date, with their fields', () => {
+  const list = dropList(parsePlan(text(DROPS())), 'current', '2027-01-01');
+  assert.deepEqual(list.map(d => [d.slug, d.date, d.name]), [['tidy-tasks', '2027-01-29', 'Drop 1 · The list'], ['tidy-tasks', '2027-02-10', 'Drop 2 · Sharing'],
+    ['budget-buddy', '2027-03-29', 'Drop 1 · Budgets']]);
+  const first = list[0];
+  assert.deepEqual({ app: first.app, slug: first.slug, date: first.date, name: first.name, features: first.features, what_to_test: first.what_to_test, minutes: first.minutes },
+    { app: 'Tidy Tasks', slug: 'tidy-tasks', date: '2027-01-29', name: 'Drop 1 · The list', features: ['Add a task', 'Tick it off'], what_to_test: ['Add three tasks'], minutes: 90 });
+  assert.deepEqual([list[2].what_to_test, list[2].minutes], [[], 0], 'what to test and minutes default to none');
+  const fast = dropList(parsePlan(text(DROPS())), 'fast', '2027-01-01');
+  assert.deepEqual(fast.map(d => [d.slug, d.date]), [['tidy-tasks', '2027-01-07'], ['tidy-tasks', '2027-01-14'], ['recipe-planner', '2027-01-14']],
+    'a drop without a scenario takes its app\'s; same date: file order');
+  assert.deepEqual(dropList(parsePlan(text()), 'current', '2027-01-01'), [], 'no drops');
+});
+
+test('PL-3: next marks each app\'s first drop dated today or later', () => {
+  const p = parsePlan(text(DROPS()));
+  const nexts = today => dropList(p, 'current', today).filter(d => d.next).map(d => `${d.slug} ${d.name}`);
+  assert.deepEqual(nexts('2027-01-01'), ['tidy-tasks Drop 1 · The list', 'budget-buddy Drop 1 · Budgets'], 'one per app');
+  assert.deepEqual(nexts('2027-01-29'), ['tidy-tasks Drop 1 · The list', 'budget-buddy Drop 1 · Budgets'], 'dated today counts');
+  assert.deepEqual(nexts('2027-01-30'), ['tidy-tasks Drop 2 · Sharing', 'budget-buddy Drop 1 · Budgets']);
+  assert.deepEqual(nexts('2027-04-01'), [], 'all in the past');
+  assert.deepEqual(dropList(p, 'fast', '2027-01-08').map(d => [d.slug, d.date, d.next]), [['tidy-tasks', '2027-01-07', false], ['tidy-tasks', '2027-01-14', true],
+    ['recipe-planner', '2027-01-14', true]]);
+});
+
+test('PL-3: dropList uses today\'s date when none is given', () => {
+  const p = DROPS();
+  p.apps[0].drops[0].date = '2001-02-10'; p.apps[0].drops[1].date = '2001-01-29'; // long past, whatever today is
+  p.apps[0].drops.push({ scenario: 'current', date: '2099-01-01', name: 'Drop 9 · Later' });
+  const list = dropList(parsePlan(text(p)), 'current');
+  assert.deepEqual(list.filter(d => d.slug === 'tidy-tasks').map(d => [d.name, d.next]), [['Drop 1 · The list', false], ['Drop 2 · Sharing', false], ['Drop 9 · Later', true]]);
+});
+
+test('PL-3: dropList does not change the plan', () => {
+  const p = parsePlan(text(DROPS()));
+  const before = JSON.stringify(p);
+  dropList(p, 'current', '2027-01-01'); dropList(p, 'fast', '2027-01-08'); milestoneTable(p);
   assert.equal(JSON.stringify(p), before);
 });
