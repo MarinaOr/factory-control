@@ -26,6 +26,16 @@ export function readFactory(path) {
 }
 export const factoryJson = path => JSON.parse(readFactory(path));
 
+// Which light path Factory's scripts/workflows.py allows: 'main' (build-story › audit) or 'early' (harden › audit,
+// the fast track, CEO decision 2026-12-31). Throws when it allows neither or both.
+export function lightPathGeneration() {
+  const py = readFactory('scripts/workflows.py');
+  const early = /ALLOWED_PATH_EXCEPTIONS = \{\("harden", "audit", "test-auditor"\)/.test(py);
+  const main = /ALLOWED_PATH_EXCEPTIONS = \{\("build-story", "audit", "test-auditor"\)/.test(py);
+  if (early === main) throw new Error(`fixture check: ${join(FACTORY, 'scripts/workflows.py')} must allow exactly one of the two known light-path keys`);
+  return early ? 'early' : 'main';
+}
+
 // Every file of a Factory template folder (e.g. templates/app), rendered with the given values:
 // Map of path relative to the folder → text.
 export function templateFiles(dir, values) {
@@ -53,6 +63,10 @@ export const WRITTEN = {
   backlog: text => `${text.trimEnd()}\n| 1 | STORY-001 Add a task | S | ready | | |\n`,
   story: '# STORY-001: Add a task\n\n- **Status:** ready\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty list, when I add "Buy milk", then it is listed.\n',
   adr: '# ADR-0001: Use a static web app\n\n- **Status:** accepted\n\nOne page, no server.\n',
+  // The design system once the CEO chose a direction (Factory main since 2026-12-26: Design writes docs/ux/).
+  designSystem: text => text.replace('| Keywords (3–5) | | |', '| Keywords (3–5) | calm, tidy, friendly | bold, playful, bright |')
+    .replace(/\*\*Chosen:\*\* _A or B, CEO, YYYY-MM-DD_/, '**Chosen:** A, CEO, 2026-12-12'),
+  mockup: '<!doctype html>\n<title>Tidy Tasks, direction A</title>\n<main><h1>Your list</h1></main>\n',
   // The project manager's resource plan (Factory's KPI branch: Plan writes docs/resources.md), with one saving.
   resources: text => WRITTEN.summary(text, 'Three small stories: the scope review is skipped.')
     .replace(/(\| Date \| Step skipped or shrunk[^\n]*\n\|[-| ]+\|\n)/, '$1| 2026-12-12 | Scope review skipped | 3 stories only | 12,000 | 15 |\n')

@@ -272,20 +272,24 @@ const MENU_OPEN = /<div\b(?=[^>]*\bid="more-menu")(?=[^>]*\bpopover\b)[^>]*>/;
 const menu = () => inner(HTML, MENU_OPEN, 'div');
 const nav = () => { const n = inner(HTML, /<nav\b[^>]*\bid="tabs"[^>]*>/, 'nav'); const m = menu(); return m ? n.replace(m, '') : n; };
 
-test('TH-2-11 / ACC-5-3: the sections are in the order the CEO needs them, Accounting after KPIs', () => {
+test('TH-2-11 / ACC-5-3 / PL-2: the sections are in the order the CEO needs them: Plan after KPIs, then Accounting', () => {
   const order = [...nav().matchAll(/<a\b[^>]*data-tab="([a-z-]+)"/g)].map(m => m[1]);
-  assert.deepEqual(order, ['overview', 'questions', 'projects', 'team', 'quality', 'kpis', 'accounting', 'organisation', 'workflows', 'settings']);
+  assert.deepEqual(order, ['overview', 'questions', 'projects', 'team', 'quality', 'kpis', 'plan', 'accounting', 'organisation', 'workflows', 'settings']);
+  assert.match(nav(), /<a href="#plan" data-tab="plan" class="wide">Plan<\/a>/, 'Plan is a wide tab (in the More menu on a phone)');
   assert.match(nav(), /<a\b[^>]*href="#accounting"/);
   assert.match(nav(), /<a\b[^>]*href="#questions"/);
   assert.match(nav(), /<a\b[^>]*href="#quality"/);
 });
 
-test('TH-2-12 / ACC-3-1: a More button opens a popover menu with Quality, KPIs, Accounting, Organisation, Workflows and Settings, each with its help line', () => {
+test('TH-2-12 / ACC-3-1 / PL-2: a More button opens a popover menu with Quality, KPIs, Plan, Accounting, Organisation, Workflows and Settings, each with its help line', () => {
   assert.match(HTML, /<button\b(?=[^>]*\bpopovertarget="more-menu")(?=[^>]*\baria-haspopup="true")[^>]*>[\s\S]*?More[\s\S]*?<\/button>/, 'the More button');
   assert.match(HTML, MENU_OPEN, 'the popover <div id="more-menu" popover>');
   const links = [...menu().matchAll(/<a\b[^>]*href="#([a-z]+)"[^>]*>([\s\S]*?)<\/a>/g)].map(m => [m[1], m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()]);
-  assert.deepEqual(links.map(l => l[0]), ['quality', 'kpis', 'accounting', 'organisation', 'workflows', 'settings']);
-  const help = { quality: 'Tests done and problems found', kpis: 'Speed, cost and savings', accounting: 'Money in and out, tax', organisation: 'Departments and agents, on or off', workflows: 'Who does what, and when', settings: 'GitHub connection' };
+  assert.deepEqual(links.map(l => l[0]), ['quality', 'kpis', 'plan', 'accounting', 'organisation', 'workflows', 'settings']);
+  assert.match(menu(), /<a href="#plan" data-more="plan">Plan<span class="help">/, 'the Plan link, like the others');
+  const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  assert.match(app, /const MORE_TABS = \['quality', 'kpis', 'plan', 'accounting', 'organisation', 'workflows', 'settings'\];/, 'MORE_TABS has plan, in the menu\'s order');
+  const help = { quality: 'Tests done and problems found', kpis: 'Speed, cost and savings', plan: 'When apps are ready, and Actions minutes', accounting: 'Money in and out, tax', organisation: 'Departments and agents, on or off', workflows: 'Who does what, and when', settings: 'GitHub connection' };
   for (const [id, text] of links) assert.ok(text.includes(help[id]), `${id}: "${help[id]}" in "${text}"`);
 });
 

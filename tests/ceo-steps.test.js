@@ -66,8 +66,10 @@ test('MF-3-2: in Discover with the drafts written and one open question, the CEO
   assert.match(r.now, /waiting for you: .*answer/i);
 });
 
+// Design's drafts (Factory main since 2026-12-26): ux.md, the design system, tokens and the mockups, the architecture and an ADR.
+const DESIGN_DRAFTS = { 'docs/adr/0001-stack.md': WRITTEN.adr, 'docs/ux/design-system.md': WRITTEN.designSystem, 'docs/ux/mockup/a/index.html': WRITTEN.mockup };
 test('MF-3-3: in Design with no open questions, nothing waits for the CEO to answer questions', NEEDS, () => {
-  const r = run('design', product([...DRAFTS, 'docs/ux.md', 'docs/architecture.md'], { 'docs/adr/0001-stack.md': WRITTEN.adr }), []);
+  const r = run('design', product([...DRAFTS, 'docs/ux.md', 'docs/architecture.md'], DESIGN_DRAFTS), []);
   assert.equal(stateOf(r, 'draft'), 'done');
   assert.equal(stateOf(r, 'questions'), 'done', 'no open questions is the evidence');
   assert.equal(r.tasks.filter(t => t.dept === 'ceo' && t.state === 'waiting' && /question/i.test(t.what)).length, 0,
@@ -76,7 +78,7 @@ test('MF-3-3: in Design with no open questions, nothing waits for the CEO to ans
 });
 
 test('MF-3-3: in Design with an open question, the CEO step waits once the drafts are done', NEEDS, () => {
-  const r = run('design', product([...DRAFTS, 'docs/ux.md', 'docs/architecture.md'], { 'docs/adr/0001-stack.md': WRITTEN.adr }), Q1);
+  const r = run('design', product([...DRAFTS, 'docs/ux.md', 'docs/architecture.md'], DESIGN_DRAFTS), Q1);
   assert.equal(stateOf(r, 'questions'), 'active');
   assert.deepEqual(tasksFor(r, 'Answer the open questions').map(t => t.state), ['waiting']);
 });

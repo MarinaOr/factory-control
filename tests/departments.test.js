@@ -41,20 +41,29 @@ function run(stage, f, silence) {
 const NOTHING = new Map();
 const UP_TO_PLAN = new Map(['docs/prd.md', 'docs/market.md', 'docs/pricing.md', 'docs/ux.md', 'docs/architecture.md', 'docs/adr/0001-stack.md', 'docs/backlog.md', 'docs/stories/STORY-001.md'].map(p => [p, { written: true }]));
 const PLAN_READY = { 'docs/adr/0001-stack.md': WRITTEN.adr, 'docs/backlog.md': WRITTEN.backlog, 'docs/stories/STORY-001.md': WRITTEN.story };
+// Design's other drafts (Factory main since 2026-12-26: the design system and the mockups, next to ux.md).
+const UX_READY = { 'docs/ux/design-system.md': WRITTEN.designSystem, 'docs/ux/mockup/a/index.html': WRITTEN.mockup };
 
 test('MF-4-1: in Plan with ux.md not written, Design is missing it, not "done so far"', NEEDS, () => {
-  const r = run('plan', files(['docs/prd.md', 'docs/market.md', 'docs/pricing.md', 'docs/architecture.md'], PLAN_READY));
+  const r = run('plan', files(['docs/prd.md', 'docs/market.md', 'docs/pricing.md', 'docs/architecture.md'], { ...PLAN_READY, ...UX_READY }));
   const design = r.part('Design');
   assert.equal(design.state, 'missing');
-  assert.deepEqual(design.outputs.map(o => [o.path, o.written]), [['docs/ux.md', false]]);
+  // Factory main: Design delivers ux.md, the design system, tokens (the app can't tell: null), the mockups and, later,
+  // the UX checks of each story.
+  assert.deepEqual(design.outputs.map(o => [o.path, o.written]),
+    [['docs/ux.md', false], ['docs/ux/design-system.md', true], ['docs/ux/tokens.json', null], ['docs/ux/mockup/', true], ['docs/ux-checks/', false]]);
   assert.equal(r.part('Product').state, 'done so far', 'Product wrote its PRD, stories and backlog');
   assert.equal(r.part('Engineering').state, 'done so far', 'Engineering wrote architecture.md and an ADR');
 });
 
 test('MF-4-1: a department missing one of several earlier documents is missing', NEEDS, () => {
-  const r = run('plan', files(['docs/prd.md', 'docs/market.md', 'docs/ux.md', 'docs/architecture.md'], PLAN_READY));
+  const r = run('plan', files(['docs/prd.md', 'docs/market.md', 'docs/ux.md', 'docs/architecture.md'], { ...PLAN_READY, ...UX_READY }));
   assert.equal(r.part('Marketing').state, 'missing', 'pricing.md (Discover) is not written');
   assert.equal(r.part('Design').state, 'done so far');
+  const noMockup = run('plan', files(['docs/prd.md', 'docs/market.md', 'docs/pricing.md', 'docs/ux.md', 'docs/architecture.md'], { ...PLAN_READY, 'docs/ux/design-system.md': WRITTEN.designSystem }));
+  assert.equal(noMockup.part('Design').state, 'missing', 'the mockups (Design) are not there');
+  const template = run('plan', files(['docs/prd.md', 'docs/market.md', 'docs/pricing.md', 'docs/ux.md', 'docs/architecture.md'], { ...PLAN_READY, 'docs/ux/mockup/a/index.html': WRITTEN.mockup }));
+  assert.equal(template.part('Design').state, 'missing', 'the design system is still the template');
 });
 
 test('MF-4-1: a document of a later stage is not missing yet', NEEDS, () => {
