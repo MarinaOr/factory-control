@@ -762,6 +762,7 @@ await step('QS-3-4 / TH-2-18: the answer dialog offers the options as quick pick
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('heading', { name: 'Answer Q-001', level: 2 }).waitFor();
   await dialog.getByText('Tidy Tasks · asked by Product Owner').waitFor();
+  assert.doesNotMatch(await dialog.innerText(), /\brun\b|in a minute|GitHub Actions/i, 'PL-4: the answer dialog promises no run on GitHub');
   assert.equal(await dialog.locator('details', { hasText: 'Read the full question' }).first().evaluate(d => d.open), true, 'short details start open');
   const pick = dialog.getByRole('group', { name: 'Pick an option' });
   assert.equal(await pick.getByRole('button').count(), 2, 'one button per option');
@@ -826,7 +827,9 @@ await step('MF-5-3: answer an open question from the product page', async () => 
   await dialog.getByRole('button', { name: /^Send/ }).click();
   await until(() => issues.length > before, 'the answer is sent as an issue');
   const made = issues.find(i => i.title === '[factory] Answer Q-001 for tidy-tasks');
-  await page.getByText(`Answer sent to the team (#${made.number}).`).waitFor(); // TH-2-18
+  // TH-2-18 / PL-4: answers cost 0 Actions minutes, and the toast says so (no "starts in a minute").
+  await page.locator('#toast').getByText(`Answer saved as #${made.number}. The team records it at its next session (no GitHub Actions run).`, { exact: true }).waitFor();
+  assert.doesNotMatch(await page.locator('#toast').innerText(), /starts in a minute/);
   const [, title, body] = calls.findLast(c => c[0] === 'issue');
   assert.equal(title, '[factory] Answer Q-001 for tidy-tasks');
   assert.match(body, /Q-001/);
@@ -874,7 +877,8 @@ await step('QS-3-2 / TH-2-17 / TH-2-14: an answer sent moves to "Answer sent", w
   assert.equal(await qCount(page, OPEN), 1, 'only the conversation on #3 is open');
   const g = qGroup(page, SENT), text = await g.innerText();
   for (const t of ['Q-001', 'Answer sent', 'Your answer:', 'No reminders in the alpha.']) assert.ok(text.includes(t), `"${t}" in:\n${text}`);
-  await g.getByText('You answered. The Chief of Staff writes it into the product\'s decisions on its next run.').waitFor();
+  // PL-4: answers start no run on GitHub; the team records them at its next session, and the help says nothing else.
+  assert.doesNotMatch(text, /\brun\b|in a minute|GitHub Actions/i, `the sent group promises no run:\n${text}`);
   const link = g.getByRole('link', { name: `See the conversation (#${sent.number})` });
   assert.ok([`#thread-${sent.number}`, sent.html_url].includes(await link.getAttribute('href')), await link.getAttribute('href'));
   assert.equal(await g.getByRole('button', { name: /^Answer(…|\.\.\.)$/ }).count(), 0, 'a question is never answered twice');
