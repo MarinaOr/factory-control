@@ -53,6 +53,10 @@ export const WRITTEN = {
   backlog: text => `${text.trimEnd()}\n| 1 | STORY-001 Add a task | S | ready | | |\n`,
   story: '# STORY-001: Add a task\n\n- **Status:** ready\n- **Size:** S\n- **Covers:** FR-1\n\n## Acceptance criteria\n- **AC-001-1:** Given an empty list, when I add "Buy milk", then it is listed.\n',
   adr: '# ADR-0001: Use a static web app\n\n- **Status:** accepted\n\nOne page, no server.\n',
+  // The design system once the CEO chose a direction (Factory main since 2026-12-26: Design writes docs/ux/).
+  designSystem: text => text.replace('| Keywords (3–5) | | |', '| Keywords (3–5) | calm, tidy, friendly | bold, playful, bright |')
+    .replace(/\*\*Chosen:\*\* _A or B, CEO, YYYY-MM-DD_/, '**Chosen:** A, CEO, 2026-12-12'),
+  mockup: '<!doctype html>\n<title>Tidy Tasks, direction A</title>\n<main><h1>Your list</h1></main>\n',
   // The project manager's resource plan (Factory's KPI branch: Plan writes docs/resources.md), with one saving.
   resources: text => WRITTEN.summary(text, 'Three small stories: the scope review is skipped.')
     .replace(/(\| Date \| Step skipped or shrunk[^\n]*\n\|[-| ]+\|\n)/, '$1| 2026-12-12 | Scope review skipped | 3 stories only | 12,000 | 15 |\n')
