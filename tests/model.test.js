@@ -176,8 +176,10 @@ test('rules block removing gates, reordering tests and code, and more rounds', N
   // Tests before code: swap red and green wherever they are (Factory main 2026-12-26: ux-spec → red → green → … → ux-check → done).
   has(errorsAfter(d => { const s = wfOf(d, 'build-story').steps, r = s.findIndex(x => x.id === 'red'), g = s.findIndex(x => x.id === 'green'); [s[r], s[g]] = [s[g], s[r]]; }), 'red → green');
   has(errorsAfter(d => stepOf(d, 'build-story', 'green').agents.push('test-engineer')), "can't share a step");
-  has(errorsAfter(d => { stepOf(d, 'build-story', 'review').loop.max = 4; }), 'at most 3 rounds');
-  has(errorsAfter(d => { delete stepOf(d, 'build-story', 'review').loop; }), 'must keep its retry loop');
+  // The code review: in build-story on Factory main, in the hardening batch since the fast track (2026-12-31).
+  const review = d => stepOf(d, wfOf(d, 'harden') ? 'harden' : 'build-story', 'review');
+  has(errorsAfter(d => { review(d).loop.max = 4; }), 'at most 3 rounds');
+  has(errorsAfter(d => { delete review(d).loop; }), 'must keep its retry loop');
   has(errorsAfter(d => { stepOf(d, 'build-story', 'checks').run = ['scripts/gate.sh apps/<slug>']; }), 'must run scripts/check-test-tamper.sh');
   has(errorsAfter(d => stepOf(d, 'discover', 'draft').agents.push('ghost-writer')), "'ghost-writer' is not an agent");
   has(errorsAfter(d => { stepOf(d, 'discover', 'revise').loop.back_to = 'g1'; }), 'only go back to this step or an earlier one');

@@ -26,6 +26,16 @@ export function readFactory(path) {
 }
 export const factoryJson = path => JSON.parse(readFactory(path));
 
+// Which light path Factory's scripts/workflows.py allows: 'main' (build-story › audit) or 'early' (harden › audit,
+// the fast track, CEO decision 2026-12-31). Throws when it allows neither or both.
+export function lightPathGeneration() {
+  const py = readFactory('scripts/workflows.py');
+  const early = /ALLOWED_PATH_EXCEPTIONS = \{\("harden", "audit", "test-auditor"\)/.test(py);
+  const main = /ALLOWED_PATH_EXCEPTIONS = \{\("build-story", "audit", "test-auditor"\)/.test(py);
+  if (early === main) throw new Error(`fixture check: ${join(FACTORY, 'scripts/workflows.py')} must allow exactly one of the two known light-path keys`);
+  return early ? 'early' : 'main';
+}
+
 // Every file of a Factory template folder (e.g. templates/app), rendered with the given values:
 // Map of path relative to the folder → text.
 export function templateFiles(dir, values) {
