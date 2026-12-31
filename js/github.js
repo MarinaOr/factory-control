@@ -77,7 +77,9 @@ export class GitHub {
 
   createBranch(name, sha) { return this.post('/git/refs', { ref: `refs/heads/${name}`, sha }); }
   // A new file on a branch through the contents API (one request; used for report screenshots on factory-reports).
+  // The branch is required: without one, GitHub would write on the default branch (main), where a push starts CI runs.
   putFile(path, base64, message, branch) {
+    if (typeof branch !== 'string' || !branch.trim()) return Promise.reject(new Error('putFile needs a branch: it never writes on the default branch.'));
     return this.put(`/contents/${path.split('/').map(encodeURIComponent).join('/')}`, { message, content: base64, branch });
   }
   // The branch, created from main's head when it is missing.
