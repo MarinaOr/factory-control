@@ -261,6 +261,15 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 // The command that answers question q of a product, and the open one already sent, if any.
 export const answerTitle = (slug, q) => `[factory] Answer ${q.id} for ${slug}`;
+// PL-4: answers start no GitHub Actions run; the team records them at its next session start. Factory's command workflow
+// skips only titles starting with exactly "[factory] Answer Q-" (answerTitle's form): a free-text command such as
+// "[factory] Answer the open questions" still starts a run, so it is not an answer here either.
+export const ANSWER_PREFIX = '[factory] Answer Q-';
+export const isAnswerCommand = title => typeof title === 'string' && title.startsWith(ANSWER_PREFIX);
+// The toast after a command is sent.
+export const sentToast = (title, n) => (isAnswerCommand(title)
+  ? `Answer saved as #${n}. The team records it at its next session (no GitHub Actions run).`
+  : `Sent to the team as #${n}. The Chief of Staff starts in a minute.`);
 export const answerSent = (commands, slug, q) => commands.find(i => i.state === 'open' && i.title === answerTitle(slug, q));
 
 // Does an open command wait for the CEO? Yes when the latest comment is someone else's, unless it is the GitHub action's
@@ -530,6 +539,12 @@ export function validateWorkflows(data, rules, org) {
     if ('workflow_ref' in r && step.workflow !== r.workflow_ref) errors.push(`${where} must run the '${r.workflow_ref}' workflow. ${r.why}`);
     for (const a of r.agents || []) if (!(step.agents || []).includes(a)) errors.push(`${where} must include ${a}. ${r.why}`);
     for (const script of r.run || []) if (!(step.run || []).some(c => c.includes(script))) errors.push(`${where} must run ${script}. ${r.why}`);
+    // run_args (factory-early review R-2): every command of the step that runs one of the rule's scripts carries each
+    // argument, as a whole word or after a space (the full-run check names its app: --app <slug>).
+    for (const cmd of step.run || []) {
+      if (!(r.run || []).some(script => cmd.includes(script))) continue;
+      for (const arg of r.run_args || []) if (!cmd.split(' ').includes(arg) && !cmd.includes(` ${arg}`)) errors.push(`${where}: \`${cmd}\` must pass ${arg}. ${r.why}`);
+    }
     if ('loop_max' in r) {
       const max = step.loop?.max;
       if (!Number.isInteger(max) || max > r.loop_max) errors.push(`${where} must keep its retry loop, at most ${r.loop_max} rounds. ${r.why}`);
@@ -561,7 +576,20 @@ const EVERY_STORY_AGENTS = ['test-engineer', 'test-auditor', 'code-reviewer'];
 // scripts/story-path.py says so. Exactly this step, this one agent and this condition.
 export const LIGHT_PATH_WHEN = 'the story is on the full path: scripts/story-path.py --story prints full (the story is not size S, '
   + 'or app source, user-visible text, or a security- or safety-relevant file changed)';
-const ALLOWED_PATH_EXCEPTIONS = new Map([[JSON.stringify(['build-story', 'audit', 'test-auditor']), LIGHT_PATH_WHEN]]);
+// The fast track (Factory's early-preview workflows.py, CEO decision 2026-12-31) moves the test audit into the
+// hardening batch and rekeys the exception: harden › audit, with the batch condition.
+export const EARLY_LIGHT_PATH_WHEN = 'a story in the batch is on the full path: scripts/story-path.py --story prints full for it (the story is not size S, '
+  + 'or app source, user-visible text, or a security- or safety-relevant file changed); the audit covers each such story';
+const LIGHT_PATHS = {
+  main: { allowed: new Map([[JSON.stringify(['build-story', 'audit', 'test-auditor']), LIGHT_PATH_WHEN]]),
+    only: "Only the light path's test audit (build-story › audit, test-auditor) may be an exception (CEO decision 2026-12-25)." },
+  early: { allowed: new Map([[JSON.stringify(['harden', 'audit', 'test-auditor']), EARLY_LIGHT_PATH_WHEN]]),
+    only: "Only the light path's test audit (harden › audit, test-auditor) may be an exception (CEO decisions 2026-12-25 and 2026-12-31)." }
+};
+// Which workflows.py is in force, read from the rules: an exception keyed on the harden workflow means the fast track's.
+// Safe to switch on a `workflow: harden` rule: the rules file only changes in a pull request together with workflows.py,
+// and the app accepts nothing that both workflows.py versions reject.
+const lightPathOf = skip => (Array.isArray(skip.path_exceptions) && skip.path_exceptions.some(e => isDict(e) && e.workflow === 'harden') ? LIGHT_PATHS.early : LIGHT_PATHS.main);
 const isDict = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 // Python's repr() of the values a key can hold, for the same message as workflows.py.
 function pyRepr(v) {
@@ -582,15 +610,14 @@ const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // The path exceptions in skip_rules, checked against the one allowed: { errors, allowed: Map('workflow\u0000step' → exception) }.
 function pathExceptions(skip) {
-  const errors = [], allowed = new Map();
+  const errors = [], allowed = new Map(), { allowed: ALLOWED_PATH_EXCEPTIONS, only } = lightPathOf(skip);
   const list = 'path_exceptions' in skip ? skip.path_exceptions : [];
   if (!Array.isArray(list)) return { errors: ['skip_rules: path_exceptions must be a list.'], allowed };
   for (const e of list) {
     const key = isDict(e) ? [e.workflow ?? null, e.step ?? null, e.agent ?? null] : null;
     const k = key && JSON.stringify(key);
     if (!key || !ALLOWED_PATH_EXCEPTIONS.has(k)) {
-      errors.push(`skip_rules: path exception ${key ? `(${key.map(pyRepr).join(', ')})` : 'None'} is not allowed. Only the light path's test audit `
-        + '(build-story › audit, test-auditor) may be an exception (CEO decision 2026-12-25).');
+      errors.push(`skip_rules: path exception ${key ? `(${key.map(pyRepr).join(', ')})` : 'None'} is not allowed. ${only}`);
     } else if (e.when !== ALLOWED_PATH_EXCEPTIONS.get(k)) {
       errors.push(`skip_rules: the light path's condition must be exactly: ${ALLOWED_PATH_EXCEPTIONS.get(k)}`);
     } else allowed.set(`${key[0]}\u0000${key[1]}`, e);

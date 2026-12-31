@@ -100,6 +100,12 @@ test('MF-2-2: any other file is written when it exists', () => {
   assert.equal(isWritten('docs/adr/0001-stack.md', WRITTEN.adr), true);
 });
 
+test('MF-2-2: the design system is written once a direction is chosen and filled in', NEEDS, () => {
+  const template = newProductFiles().get('docs/ux/design-system.md');
+  assert.ok(template, 'fixture check: the template has docs/ux/design-system.md');
+  assert.equal(isWritten('docs/ux/design-system.md', WRITTEN.designSystem(template)), true);
+});
+
 test('MF-2-2: every Factory template document reads as not written', NEEDS, () => {
   const files = newProductFiles();
   const docs = [...files.keys()].filter(rel => rel.endsWith('.md') && rel !== 'README.md' && rel !== 'docs/status.md' || rel.endsWith('.gitkeep'));

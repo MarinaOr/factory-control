@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { needsFactory, factoryJson } from './factory-files.mjs';
+import { needsFactory, factoryJson, lightPathGeneration } from './factory-files.mjs';
 import { pythonValidate } from './runs-fixture.mjs';
 import * as model from '../js/model.js';
 
@@ -132,8 +132,12 @@ test('PE-6: the resource steward check is kept', () => {
   assert.deepEqual(check(data(), rules({ steward: 'resource-wizard' })), ["skip_rules: the resource steward 'resource-wizard' is not an agent in company/org.json."]);
 });
 
+// These cases are main-shaped (EP-3 in pathex-early.test.js): the app answers them as main's workflows.py does. A
+// factory-early workflows.py (harden › audit) answers only these the same way; the others are in pathex-early.test.js.
+const SAME_IN_BOTH = ['path_exceptions is text', 'path_exceptions is an object', 'no path exceptions', 'no path_exceptions key', 'no skip_rules', 'skip_rules is a list'];
 test('PE-1..PE-6 (real data): the app gives exactly workflows.py\'s errors, in its order, for every case', needsFactory('scripts/workflows.py'), () => {
-  for (const [name, [d, r]] of Object.entries(CASES)) {
+  const names = lightPathGeneration() === 'main' ? Object.keys(CASES) : SAME_IN_BOTH;
+  for (const [name, [d, r]] of Object.entries(CASES).filter(([n]) => names.includes(n))) {
     const py = pythonValidate(structuredClone(d), structuredClone(r), org());
     assert.deepEqual(check(structuredClone(d), structuredClone(r)), py, name);
   }
@@ -187,16 +191,17 @@ test('PE-7: the step editor shows stepSkipNote\'s note', () => {
 
 // ---------- PE-8 ----------
 const REAL = ['company/workflows.json', 'company/workflow-rules.json', 'company/org.json', 'scripts/workflows.py'];
-test('PE-8 (real data): Factory main\'s workflows, rules and org pass, in the app and in workflows.py', needsFactory(...REAL), () => {
+test('PE-8 (real data): Factory\'s workflows, rules and org pass (main or the fast track), in the app and in workflows.py', needsFactory(...REAL), () => {
   const d = factoryJson('company/workflows.json'), r = factoryJson('company/workflow-rules.json'), o = factoryJson('company/org.json');
   assert.ok(Array.isArray(r.skip_rules?.path_exceptions) && r.skip_rules.path_exceptions.length, 'fixture check: Factory has the path exception');
   assert.deepEqual(pythonValidate(d, r, o), [], 'fixture check: workflows.py accepts them');
   assert.deepEqual(validateWorkflows(d, r, o), []);
 });
 
-test('PE-8 (real data): changing the light path on Factory main gives workflows.py\'s errors', needsFactory(...REAL), () => {
+test('PE-8 (real data): changing the light path in Factory\'s files gives workflows.py\'s errors', needsFactory(...REAL), () => {
   const variants = {
-    'the step\'s condition': (d, r) => { d.workflows.find(w => w.id === 'build-story').steps.find(s => s.id === 'audit').when = 'the story is big'; },
+    // The excepted step is the one the rules name: build-story › audit on main, harden › audit on the fast track.
+    'the step\'s condition': (d, r) => { const e = r.skip_rules.path_exceptions[0]; d.workflows.find(w => w.id === e.workflow).steps.find(s => s.id === e.step).when = 'the story is big'; },
     'the exception\'s condition': (d, r) => { r.skip_rules.path_exceptions[0].when = 'the story is big'; },
     'no exception': (d, r) => { r.skip_rules.path_exceptions = []; },
     'a shrunk list': (d, r) => { r.skip_rules.never_agents = r.skip_rules.never_agents.filter(a => a !== 'test-auditor'); }

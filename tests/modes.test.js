@@ -179,10 +179,12 @@ test('MODE-2-1: with Quality & Compliance off, the protected build steps stop', 
   const { org, workflows, rules } = real();
   const next = applyMode(org, { id: 'no-qa', name: 'No QA', about: '', departments: { quality: false } });
   const impact = modeImpact(org, next, workflows, rules);
-  for (const id of ['red', 'audit', 'review']) {
-    const s = find(impact, 'build-story', id);
-    assert.ok(s, `build-story › ${id} is listed`);
-    assert.equal(s.outcome, 'stops here', `build-story › ${id} is required (rules.required) or never skipped (skip_rules)`);
+  // The test audit and the code review: in build-story on Factory main, in the hardening batch since the fast track.
+  const checks = workflows.workflows.some(w => w.id === 'harden') ? 'harden' : 'build-story';
+  for (const [wf, id] of [['build-story', 'red'], [checks, 'audit'], [checks, 'review']]) {
+    const s = find(impact, wf, id);
+    assert.ok(s, `${wf} › ${id} is listed`);
+    assert.equal(s.outcome, 'stops here', `${wf} › ${id} is required (rules.required) or never skipped (skip_rules)`);
   }
   assert.ok(!find(impact, 'build-story', 'green'), 'the developer still writes code: green is not silenced');
 });
