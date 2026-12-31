@@ -3,7 +3,10 @@
 // Staff) records the answer at its next session start and closes the issue with "Recorded in <file> (<commit>)".
 //
 // API contract:
-//   - isAnswerCommand(title) in js/model.js (next to answerTitle): true for titles starting "[factory] Answer ".
+//   - isAnswerCommand(title) in js/model.js (next to answerTitle): true only for titles starting exactly
+//     "[factory] Answer Q-" (answerTitle gives "[factory] Answer Q-<id> for <slug>"). Free-text commands such as
+//     "[factory] Answer the open questions with my defaults" are not answers: they still start a run and keep the old
+//     toast (review finding, Chief of Staff 2026-12-31).
 //   - ASSUMPTION: sentToast(title, number) in js/model.js returns the toast shown after a command is sent; js/app.js
 //     shows it for every command it sends (postCommand), and the answer dialog no longer shows its own toast.
 //   - The question board (questionBoard) does not change: "sent" while the answer issue is open, "answered" once the
@@ -27,13 +30,15 @@ test('PL-4: isAnswerCommand is true for the answer commands the app sends', () =
   const isAnswerCommand = fn('isAnswerCommand');
   assert.equal(isAnswerCommand(answerTitle('tidy-tasks', { id: 'Q-001' })), true);
   assert.equal(isAnswerCommand('[factory] Answer Q-012 for budget-buddy'), true);
-  assert.equal(isAnswerCommand('[factory] Answer anything'), true, 'any title that starts "[factory] Answer "');
+  assert.equal(isAnswerCommand('[factory] Answer Q-7 for recipe-planner'), true, 'any title that starts exactly "[factory] Answer Q-"');
 });
 
-test('PL-4: isAnswerCommand is false for every other title', () => {
+test('PL-4: isAnswerCommand is false for every other title, free-text "[factory] Answer …" commands included', () => {
   const isAnswerCommand = fn('isAnswerCommand');
   for (const t of ['[factory] Next step for tidy-tasks', '[factory] Approve G1 for tidy-tasks', '[factory] Answers to the review',
-    '[factory] Answer', '[factory]Answer Q-001 for tidy-tasks', 'Answer Q-001 for tidy-tasks', '[factory] Tidy Tasks: Answer Q-001?',
+    '[factory] Answer the open questions with my defaults', '[factory] Answer all questions for tidy-tasks', '[factory] Answer Q',
+    '[factory] Answer q-001 for tidy-tasks', '[Factory] Answer Q-001 for tidy-tasks', '[factory] answer Q-001 for tidy-tasks',
+    '[factory] Answer', '[factory] Answer ', '[factory]Answer Q-001 for tidy-tasks', 'Answer Q-001 for tidy-tasks', '[factory] Tidy Tasks: Answer Q-001?',
     ' x [factory] Answer Q-001 for tidy-tasks', '']) {
     assert.equal(isAnswerCommand(t), false, JSON.stringify(t));
   }
@@ -47,9 +52,10 @@ test('PL-4: after an answer, the toast says it is saved and costs no Actions run
   assert.equal(sentToast('[factory] Answer Q-002 for recipe-planner', 7), ANSWER_TOAST(7));
 });
 
-test('PL-4: other commands keep today\'s toast', () => {
+test('PL-4: other commands, free-text "Answer …" commands included, keep today\'s toast', () => {
   const sentToast = fn('sentToast');
-  for (const [t, n] of [['[factory] Next step for tidy-tasks', 5], ['[factory] Approve G2 for budget-buddy', 6], ['[factory] Answers to the review', 8]]) {
+  for (const [t, n] of [['[factory] Next step for tidy-tasks', 5], ['[factory] Approve G2 for budget-buddy', 6], ['[factory] Answers to the review', 8],
+    ['[factory] Answer the open questions with my defaults', 9], ['[factory] Answer all questions for tidy-tasks', 10]]) {
     assert.equal(sentToast(t, n), OTHER_TOAST(n), t);
   }
 });
