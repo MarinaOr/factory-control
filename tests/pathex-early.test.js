@@ -20,6 +20,10 @@
 //   EP-6 The early order and required rules (privacy before the preview, the harden steps) give workflows.py's messages.
 //   EP-7 stepSkipNote: harden › audit gets the light-path note under early rules; build-story › audit gets the
 //        "Leave this empty" warning there.
+//   EP-9 run_args (factory-early review R-2): a required rule's run_args must appear in every command of the step that
+//        runs one of the rule's scripts: the release and readiness full-run steps pass --app <slug> to
+//        scripts/ci-full-run.py. "<where>: `<cmd>` must pass <arg>. <why>", after the rule's "must run" errors.
+//        Main's rules have no run_args, so main-shaped files are not checked for it.
 //   EP-8 (real data) Every case below of the same generation as FACTORY_DIR's scripts/workflows.py gives exactly its
 //        errors; Factory's real company files pass (PE-8 in pathex.test.js).
 //
@@ -66,7 +70,8 @@ const W = { tests: 'Tests first.', green: 'Code against tests it did not write.'
   privacy: 'Privacy before the preview.', preview: 'Previewed after the gate and the reviews.', audit: 'An independent test audit.',
   review: 'An independent review, at most 3 rounds.', gate: 'The Done gate.', safety: 'A clinical-safety review for high-risk stories.',
   o1: 'Tests before code; the gate and the safety review before the preview.', o2: 'The privacy review reads the gated code.',
-  o3: 'The screen is specified before its tests.', o4: 'Checks over the batch, then the Done gate.' };
+  o3: 'The screen is specified before its tests.', o4: 'Checks over the batch, then the Done gate.',
+  g3run: 'G3 needs a full CI run of this app.', g4run: 'G4 and G5 need a full CI run of this app.' };
 const earlyRules = (skip = {}) => ({
   kinds: KINDS, groups: ['build'], max_retry_rounds: 3,
   never_together: [{ agents: ['test-engineer', 'developer'], why: 'Separation of duties.' }],
@@ -79,7 +84,9 @@ const earlyRules = (skip = {}) => ({
     { workflow: 'harden', step: 'audit', kind: 'agents', agents: ['test-auditor'], why: W.audit },
     { workflow: 'harden', step: 'review', kind: 'agents', agents: ['code-reviewer'], loop_max: 3, why: W.review },
     { workflow: 'harden', step: 'gate', kind: 'chief', run: ['scripts/check-test-tamper.sh', 'scripts/gate.sh apps/<slug> --done', 'scripts/check-traceability.py'], why: W.gate },
-    { workflow: 'build-story', step: 'safety', kind: 'agents', agents: ['clinical-safety-reviewer'], why: W.safety }
+    { workflow: 'build-story', step: 'safety', kind: 'agents', agents: ['clinical-safety-reviewer'], why: W.safety },
+    { workflow: 'release', step: 'full-run', kind: 'chief', run: ['scripts/ci-full-run.py'], run_args: ['--app <slug>'], why: W.g3run },
+    { workflow: 'readiness', step: 'full-run', kind: 'chief', run: ['scripts/ci-full-run.py'], run_args: ['--app <slug>'], why: W.g4run }
   ],
   order: [
     { workflow: 'build-story', steps: ['red', 'green', 'checks', 'safety', 'preview'], why: W.o1 },
@@ -89,6 +96,17 @@ const earlyRules = (skip = {}) => ({
   ],
   skip_rules: skipRules([earlyException()], [{ workflow: 'build-story', step: 'privacy', why: 'a fact' }, { workflow: 'build-story', step: 'safety', why: 'a fact' }], skip)
 });
+// The release and readiness workflows with their full-run steps; app: what follows the commit in the command.
+const fullRuns = app => [
+  { id: 'release', name: 'Internal release', group: 'build', steps: [
+    { id: 'full-run', name: 'Full CI run', kind: 'chief', run: [`python3 scripts/ci-full-run.py check <release PR head sha>${app}`] },
+    { id: 'g3', name: 'Ready for the alpha', kind: 'gate', gate: 'G3' }
+  ] },
+  { id: 'readiness', name: 'Readiness review', group: 'build', steps: [
+    { id: 'full-run', name: 'Full CI run', kind: 'chief', run: [`python3 scripts/ci-full-run.py check <sha under review>${app}`] },
+    { id: 'g4', name: 'Ready for testers', kind: 'gate', gate: 'G4' }
+  ] }
+];
 const earlyData = (audit = {}) => ({ workflows: [
   { id: 'build-story', name: 'Build one story (fast track)', group: 'build', steps: [
     { id: 'ux-spec', name: 'Specify the screen', kind: 'agents', agents: ['ux-designer'], when: 'a named screen has no spec yet' },
@@ -107,7 +125,8 @@ const earlyData = (audit = {}) => ({ workflows: [
     { id: 'ux-check', name: 'UX check', kind: 'agents', agents: ['ux-designer'], alongside_previous: true, when: 'a story in the batch is a UI story' },
     { id: 'gate', name: 'Done gate', kind: 'chief', run: ['scripts/check-test-tamper.sh <baseline> apps/<slug>', 'scripts/gate.sh apps/<slug> --done --story <STORY>', 'python3 scripts/check-traceability.py apps/<slug> --all --write'] },
     { id: 'done', name: 'Done', kind: 'chief' }
-  ] }
+  ] },
+  ...fullRuns(' --app <slug>')
 ] });
 const stepOf = (d, wid, sid) => d.workflows.find(w => w.id === wid).steps.find(s => s.id === sid);
 const edit = (d, fn) => { fn(d); return d; };
@@ -150,7 +169,22 @@ const CASES = {
   }), earlyRules()],
   'early: the review lost its retry loop': ['early', edit(earlyData(), d => { delete stepOf(d, 'harden', 'review').loop; }), earlyRules()],
   'early: the preview gate without --preview': ['early', edit(earlyData(), d => { stepOf(d, 'build-story', 'checks').run[1] = 'scripts/gate.sh apps/<slug> --done --story <STORY>'; }), earlyRules()],
-  'early: no harden workflow': ['early', edit(earlyData(), d => { d.workflows.pop(); }), earlyRules()]
+  'early: no harden workflow': ['early', edit(earlyData(), d => { d.workflows = d.workflows.filter(w => w.id !== 'harden'); }), earlyRules()],
+  'early: full runs without --app': ['early', edit(earlyData(), d => {
+    for (const wid of ['release', 'readiness']) { const s = stepOf(d, wid, 'full-run'); s.run = s.run.map(c => c.replace(' --app <slug>', '')); }
+  }), earlyRules()],
+  'early: a full run for another app': ['early', edit(earlyData(), d => {
+    const s = stepOf(d, 'release', 'full-run'); s.run = s.run.map(c => c.replace(' --app <slug>', ' --app other-app'));
+  }), earlyRules()],
+  'early: --app before the commit, and a second command': ['early', edit(earlyData(), d => {
+    stepOf(d, 'release', 'full-run').run = ['python3 scripts/ci-full-run.py check --app <slug> <release PR head sha>', 'echo the run is recorded'];
+  }), earlyRules()],
+  'early: two full-run commands, one without --app': ['early', edit(earlyData(), d => {
+    stepOf(d, 'readiness', 'full-run').run.push('python3 scripts/ci-full-run.py check <sha under review> --all');
+  }), earlyRules()],
+  'early: no full-run script at all': ['early', edit(earlyData(), d => { stepOf(d, 'release', 'full-run').run = ['scripts/gate.sh apps/<slug> --done']; }), earlyRules()],
+  'main: a full run without --app (no run_args rule)': ['main', edit(mainData(), d => { d.workflows.push(...fullRuns('')); }),
+    edit(mainRules(), r => { r.required.push({ workflow: 'release', step: 'full-run', kind: 'chief', run: ['scripts/ci-full-run.py'], why: W.g3run }); })]
 };
 const run = name => validateWorkflows(structuredClone(CASES[name][1]), structuredClone(CASES[name][2]), org());
 
@@ -232,6 +266,29 @@ test('EP-6: the harden steps and the preview gate are required, with workflows.p
   assert.deepEqual(run('early: no harden workflow'), [
     `harden › audit is required. ${W.audit}`, `harden › review is required. ${W.review}`, `harden › gate is required. ${W.gate}`
   ]);
+});
+
+// ---------- EP-9 ----------
+const MUST_PASS = (wid, cmd, why) => `${wid} › full-run: \`${cmd}\` must pass --app <slug>. ${why}`;
+test('EP-9: removing --app <slug> from the full-run commands gives workflows.py\'s run_args errors', () => {
+  assert.deepEqual(run('early: full runs without --app'), [
+    MUST_PASS('release', 'python3 scripts/ci-full-run.py check <release PR head sha>', W.g3run),
+    MUST_PASS('readiness', 'python3 scripts/ci-full-run.py check <sha under review>', W.g4run)
+  ]);
+  assert.deepEqual(run('early: a full run for another app'),
+    [MUST_PASS('release', 'python3 scripts/ci-full-run.py check <release PR head sha> --app other-app', W.g3run)]);
+});
+
+test('EP-9: every command that runs the script is checked; others are not, and --app may come anywhere after a space', () => {
+  assert.deepEqual(run('early: --app before the commit, and a second command'), []);
+  assert.deepEqual(run('early: two full-run commands, one without --app'),
+    [MUST_PASS('readiness', 'python3 scripts/ci-full-run.py check <sha under review> --all', W.g4run)]);
+  assert.deepEqual(run('early: no full-run script at all'), [`release › full-run must run scripts/ci-full-run.py. ${W.g3run}`],
+    'no command runs the script: only the "must run" error');
+});
+
+test('EP-9: main-shaped rules have no run_args, so a full run without --app still passes', () => {
+  assert.deepEqual(run('main: a full run without --app (no run_args rule)'), []);
 });
 
 // ---------- EP-7 ----------
