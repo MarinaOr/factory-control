@@ -539,6 +539,12 @@ export function validateWorkflows(data, rules, org) {
     if ('workflow_ref' in r && step.workflow !== r.workflow_ref) errors.push(`${where} must run the '${r.workflow_ref}' workflow. ${r.why}`);
     for (const a of r.agents || []) if (!(step.agents || []).includes(a)) errors.push(`${where} must include ${a}. ${r.why}`);
     for (const script of r.run || []) if (!(step.run || []).some(c => c.includes(script))) errors.push(`${where} must run ${script}. ${r.why}`);
+    // run_args (factory-early review R-2): every command of the step that runs one of the rule's scripts carries each
+    // argument, as a whole word or after a space (the full-run check names its app: --app <slug>).
+    for (const cmd of step.run || []) {
+      if (!(r.run || []).some(script => cmd.includes(script))) continue;
+      for (const arg of r.run_args || []) if (!cmd.split(' ').includes(arg) && !cmd.includes(` ${arg}`)) errors.push(`${where}: \`${cmd}\` must pass ${arg}. ${r.why}`);
+    }
     if ('loop_max' in r) {
       const max = step.loop?.max;
       if (!Number.isInteger(max) || max > r.loop_max) errors.push(`${where} must keep its retry loop, at most ${r.loop_max} rounds. ${r.why}`);
@@ -581,7 +587,8 @@ const LIGHT_PATHS = {
     only: "Only the light path's test audit (harden › audit, test-auditor) may be an exception (CEO decisions 2026-12-25 and 2026-12-31)." }
 };
 // Which workflows.py is in force, read from the rules: an exception keyed on the harden workflow means the fast track's.
-// The rules file only changes in a pull request together with workflows.py.
+// Safe to switch on a `workflow: harden` rule: the rules file only changes in a pull request together with workflows.py,
+// and the app accepts nothing that both workflows.py versions reject.
 const lightPathOf = skip => (Array.isArray(skip.path_exceptions) && skip.path_exceptions.some(e => isDict(e) && e.workflow === 'harden') ? LIGHT_PATHS.early : LIGHT_PATHS.main);
 const isDict = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 // Python's repr() of the values a key can hold, for the same message as workflows.py.
