@@ -5,7 +5,8 @@ import {
   waitingGate, parseProposals, decideProposal, renderTemplate, setFactoryFields, agentMarkdown, removeMember, waitingItems, whereNote, isSessionBranch, known, connectionProblem, setupRequest, setupTitle,
   KIND_LABELS, KIND_HELP, describeStep, openQuestions, GROUP_LABELS, agentsOf, validateWorkflows, requiredRule, stepGroups, lanesFor, interactions, uniqueId, moveItem, callersOf,
   answerTitle, answerSent, answerRequest, andList, stepSkipNote, validateModes, agentModel, MODEL_LABEL,
-  parseQuestions, parseDecisions, questionBoard
+  parseQuestions, parseDecisions, questionBoard,
+  reportTitle, reportLabels, reportBody, screenshotPath, screenshotUrl, parseReports, openReportCounts, REPORT_LABEL, REPORTS_BRANCH, SEVERITIES
 } from './model.js';
 import { parseReport, qualitySummary, ownerIds, FINDING_CATEGORIES } from './quality.js';
 import { parseLedger, parseSubscriptions, currentPlans, planChanges, parseTaxRules, summarise as summariseMoney, taxView, formatDkk, formatMoney, parseAmount,
@@ -92,7 +93,7 @@ async function load() {
   const sync = $('sync');
   sync.textContent = 'Reading the organisation…';
   const optional = p => gh.file(p).catch(e => (e.status === 404 ? { text: '', sha: null } : Promise.reject(e)));
-  const [orgFile, proposalsFile, branches, pulls, commands, wfFile, rulesFile, modesFile] = await Promise.all([
+  const [orgFile, proposalsFile, branches, pulls, commands, wfFile, rulesFile, modesFile, reports] = await Promise.all([
     gh.file('company/org.json'),
     gh.file('company/proposals.md').catch(e => (e.status === 404 ? { text: '', sha: null } : Promise.reject(e))),
     gh.branches(),
@@ -100,7 +101,8 @@ async function load() {
     gh.issues(COMMAND_LABEL).catch(() => []),
     optional('company/workflows.json'),
     optional('company/workflow-rules.json'),
-    optional('company/modes.json')
+    optional('company/modes.json'),
+    gh.reports(REPORT_LABEL).catch(() => []) // RP-4: every app's problem reports, in one call
   ]);
   const scan = branches.filter(b => BRANCH_RE.test(b.name)).slice(0, 40);
   sync.textContent = `Scanning ${scan.length} branches…`;
@@ -170,7 +172,7 @@ async function load() {
     proposals, products: productList.sort((a, b) => a.name.localeCompare(b.name)), videos: videoList,
     pulls, commands: commands.filter(i => !i.pull_request), loadedAt: new Date(), companyDocs, agentFiles,
     workflows: wfFile.text ? JSON.parse(wfFile.text) : null, wfSha: wfFile.sha, rules: rulesFile.text ? JSON.parse(rulesFile.text) : null,
-    modesSha: modesFile.sha
+    modesSha: modesFile.sha, reports: (Array.isArray(reports) ? reports : []).filter(i => !i.pull_request)
   };
   const modes = modesOf(modesFile.text, data.org);
   data.modesFile = modes.data || null; data.modesProblem = modes.problem || null;
@@ -243,6 +245,13 @@ function viewOverview() {
   const active = agents.filter(([dep, m]) => isMemberActive(dep, m)).length;
   const maxRing = Math.max(0, ...d.products.map(p => RING_BY_STAGE[p.stage] || 0));
   const waiting = d.waiting.map(waitingRow);
+  // RP-4: the open problem reports per app (the team's to fix; shown so you see what is still open).
+  const reportCounts = openReportCounts(d.reports);
+  const reportRows = d.products.filter(p => reportCounts.get(p.slug)).map(p => {
+    const n = reportCounts.get(p.slug);
+    return el('div', { class: 'item' }, el('div', { class: 'what' }, `${p.name}: ${n} open problem ${n === 1 ? 'report' : 'reports'}`),
+      el('div', { class: 'row' }, el('a', { class: 'buttonlike small', href: `#product-${encodeURIComponent(p.slug)}` }, 'See them')));
+  });
   const openCommands = d.commands.filter(i => i.state === 'open');
   return el('div', {},
     el('p', { class: 'muted small' }, `${d.org.company || 'Company'} · ${state.cfg.owner}/${state.cfg.repo}`),
@@ -251,7 +260,7 @@ function viewOverview() {
       `Mode: ${modeOfOrg(d.org, modeList(d))?.name || 'Custom'}`)),
     el('section', { class: 'section' },
       el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : 'Nothing is waiting for you'),
-      ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')])),
+      ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')]), ...reportRows),
     portfolio(),
     el('section', { class: 'section duo' }, performanceCard(), qualityCard(), moneyCard()),
     el('p', { class: 'muted', style: 'margin-top:32px;max-width:62ch' }, s.meaning, ' Includes products still on their branches.'),
@@ -787,8 +796,10 @@ function viewProduct(slug) {
       gate ? el('button', { class: 'small', type: 'button', onclick: e => { if (window.confirm(`Approve ${gate} for ${p.name}?`)) sendCommand(`[factory] Approve ${gate} for ${p.slug}`, COMMANDS.find(c => c.id === 'gate').text({ product: p.slug, gate, branch: p.branch }), e.currentTarget); } }, `Approve ${gate}`) : null,
       el('button', { class: gate ? 'ghost small' : 'small', type: 'button', onclick: e => nextStep(p, e.currentTarget) }, 'Next step'),
       el('button', { class: 'ghost small', type: 'button', onclick: () => askTeamDialog(p) }, 'Ask the team…'),
+      el('button', { class: 'ghost small', type: 'button', onclick: () => reportDialog(p) }, 'Report a problem'),
       el('a', { href: `https://github.com/${state.cfg.owner}/${state.cfg.repo}/tree/${encodeURIComponent(p.branch)}/apps/${p.slug}`, target: '_blank', rel: 'noopener' }, 'All files on GitHub')),
     el('section', { class: 'section' }, el('h2', {}, 'Now'), now),
+    reportsSection(p),
     el('section', { class: 'section' }, el('h2', {}, 'Departments on it'),
       el('p', { class: 'muted small', style: 'margin:-4px 0 12px;max-width:72ch' }, 'What each department is doing, what it needs from the others and what it delivers. Open any document to read it.'), depts),
     el('section', { class: 'section' }, el('h2', {}, 'This stage, step by step'), stage),
@@ -1143,6 +1154,130 @@ function askTeamDialog(p) {
         if (issue) { close(); location.hash = `#thread-${issue.number}`; }
       } }, 'Send'))
   ]);
+}
+
+// ---------- Report a problem (RP-1..RP-4) ----------
+// The CEO's reports on an app's early preview: GitHub issues labelled alpha-report, app:<slug> and severity:<…>.
+// Never the command label (that starts a paid run on GitHub Actions). Screenshots go to the factory-reports branch,
+// never main, so no CI run starts.
+const SEVERITY_HELP = {
+  critical: "Critical: you can't use a core flow, or data is lost, or health or safety information is wrong.",
+  major: 'Major: a feature is broken or wrong.',
+  minor: 'Minor: it looks wrong, a typo, a small annoyance.'
+};
+const SEVERITY_PILL = { critical: 'pill bad', major: 'pill warn', minor: 'pill quiet' };
+const SEVERITY_COLOR = { critical: 'b60205', major: 'd93f0b', minor: 'fbca04' };
+const SHOT_MAX = 1024 * 1024;
+
+// RP-3: a screenshot made at most 1600 px on the long side, as JPEG (quality 0.8, then 0.6 once). { blob } or { error }.
+async function shrinkScreenshot(file) {
+  if (!file || !/^image\//.test(file.type)) return { error: 'That file is not an image. Choose a screenshot (PNG or JPEG).' };
+  let bmp;
+  try { bmp = await createImageBitmap(file); } catch { return { error: "Your browser can't read this image. Choose a PNG or JPEG screenshot." }; }
+  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); bmp.close?.();
+  for (const q of [0.8, 0.6]) {
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', q));
+    if (!blob) return { error: "Your browser can't read this image. Choose a PNG or JPEG screenshot." };
+    if (blob.size <= SHOT_MAX) return { blob, width: c.width, height: c.height };
+  }
+  return { error: 'This screenshot is still over 1 MB after making it smaller. Crop it to the part that shows the problem and try again.' };
+}
+const rand36 = () => [...crypto.getRandomValues(new Uint8Array(6))].map(b => (b % 36).toString(36)).join('');
+
+// Stores the screenshot on the factory-reports branch (created from main when missing) and returns its URL.
+async function uploadScreenshot(slug, blob) {
+  const gh = state.gh;
+  await gh.ensureBranch(REPORTS_BRANCH);
+  const path = screenshotPath(slug, today(), rand36());
+  await gh.putFile(path, await base64Of(blob), `report screenshot for ${slug}`, REPORTS_BRANCH);
+  return screenshotUrl(state.cfg.owner, state.cfg.repo, path);
+}
+
+function reportDialog(p) {
+  let shot = null;
+  const doing = el('textarea', { id: 'rp-doing', style: 'min-height:90px', placeholder: 'e.g. Adding a task with a due date, then pressing Save.' });
+  const wrong = el('textarea', { id: 'rp-wrong', style: 'min-height:90px', placeholder: 'e.g. The task disappeared. It came back after a reload.' });
+  const version = el('input', { id: 'rp-version', autocomplete: 'off', placeholder: 'shown on the preview\'s marker, e.g. 0.3.0-preview.12' });
+  const file = el('input', { id: 'rp-shot', type: 'file', accept: 'image/*' });
+  const shotLine = el('p', { class: 'small muted', hidden: true });
+  const alert = el('div', { class: 'item blocks', role: 'alert', hidden: true });
+  const send = el('button', { type: 'button', disabled: true }, 'Send report');
+  const ready = () => { send.disabled = !(doing.value.trim() && wrong.value.trim()); };
+  doing.addEventListener('input', ready); wrong.addEventListener('input', ready);
+  const severity = () => document.querySelector('input[name="rp-severity"]:checked')?.value || 'major';
+  const sevChoices = el('fieldset', { class: 'pick' }, el('legend', {}, 'How bad is it?'),
+    SEVERITIES.map(sv => el('label', { class: 'check' }, el('input', { type: 'radio', name: 'rp-severity', value: sv, checked: sv === 'major' }),
+      el('span', {}, el('b', {}, capital(sv)), el('span', { class: 'muted small' }, `: ${SEVERITY_HELP[sv].replace(/^[^:]+: /, '')}`)))));
+  file.addEventListener('change', async () => {
+    const f = file.files?.[0];
+    shot = null; alert.hidden = true; shotLine.hidden = true;
+    if (!f) return;
+    shotLine.textContent = 'Making the screenshot smaller…'; shotLine.hidden = false;
+    const r = await shrinkScreenshot(f);
+    if (r.error) { file.value = ''; shotLine.hidden = true; alert.textContent = r.error; alert.hidden = false; return; }
+    shot = r.blob;
+    shotLine.textContent = `Screenshot ready: ${r.width} × ${r.height}, ${Math.max(1, Math.round(r.blob.size / 1024))} KB.`;
+  });
+  openDialog(close => [
+    el('h2', {}, `Report a problem with ${p.name}`),
+    el('p', { class: 'muted small' }, 'The team reads every report before the next story, fixes it and tells you the preview version that has the fix.'),
+    alert,
+    el('label', {}, 'What were you doing?', doing),
+    el('label', {}, 'What went wrong?', wrong),
+    el('label', {}, 'Preview version (optional)', version),
+    sevChoices,
+    el('label', {}, 'Screenshot (optional)', file, el('span', { class: 'help' }, 'One image. It is made smaller and kept on the factory-reports branch.')), shotLine,
+    el('div', { class: 'row end' }, el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'), send)
+  ]);
+  send.addEventListener('click', () => busy(send, async () => {
+    alert.hidden = true;
+    const sv = severity();
+    let url = null, shotFailed = false;
+    try {
+      const labels = reportLabels({ slug: p.slug, severity: sv });
+      if (shot) { try { url = await uploadScreenshot(p.slug, shot); } catch { shotFailed = true; } }
+      await state.gh.ensureLabel(REPORT_LABEL, '5319e7', 'A problem the CEO found in an early preview (Factory Control)');
+      await state.gh.ensureLabel(`app:${p.slug}`, 'c5def5', `Reports about ${p.name}`);
+      await state.gh.ensureLabel(`severity:${sv}`, SEVERITY_COLOR[sv], SEVERITY_HELP[sv]);
+      const issue = await state.gh.createIssue(reportTitle({ product: p.name, wrong: wrong.value }),
+        reportBody({ product: p.name, slug: p.slug, version: version.value, doing: doing.value, wrong: wrong.value, severity: sv, screenshotUrl: url, date: today() }), labels);
+      if (state.data) state.data.reports = [issue, ...(state.data.reports || [])];
+      close();
+      toast(`Reported as #${issue.number}. The team checks reports before each story.${shotFailed ? ' The screenshot could not be attached.' : ''}`, shotFailed);
+      if (location.hash === `#product-${encodeURIComponent(p.slug)}`) route();
+    } catch (e) {
+      alert.textContent = `The report was not sent: ${errText(e)} Your text is kept: press Send report to try again.`;
+      alert.hidden = false;
+    }
+  }));
+  doing.focus();
+}
+
+// RP-4: the app's reports on its page; the comments of closed ones are read to find "Fixed in <version>".
+function reportsSection(p) {
+  const list = el('div', { class: 'stack', style: 'gap:8px' });
+  const draw = comments => {
+    const reports = parseReports(state.data?.reports || [], p.slug, comments);
+    if (!reports.length) { list.replaceChildren(el('p', { class: 'muted' }, 'No reports yet. Use "Report a problem" when something in the preview is wrong.')); return; }
+    list.replaceChildren(...reports.map(r => el('div', { class: 'item' },
+      el('div', { class: 'what' }, el('span', { class: SEVERITY_PILL[r.severity] }, capital(r.severity)), ' ', el('b', {}, r.title),
+        el('div', { class: 'muted small' }, `${r.state === 'open' ? 'Open' : r.state === 'fixed' ? `Fixed in ${r.fixedIn}` : 'Closed'} · reported ${dayText(r.date)} · #${r.number}`)),
+      el('div', { class: 'row' }, el('a', { href: r.url, target: '_blank', rel: 'noopener' }, 'Open on GitHub')))));
+  };
+  const closed = (state.data?.reports || []).filter(i => i.state === 'closed' && i.comments > 0
+    && parseReports([i], p.slug).length);
+  state.reportComments ||= new Map();
+  const known = () => Object.fromEntries(closed.map(i => [i.number, state.reportComments.get(`${i.number}:${i.comments}`)]).filter(([, c]) => c));
+  draw(known());
+  const missing = closed.filter(i => !state.reportComments.has(`${i.number}:${i.comments}`));
+  if (missing.length) {
+    pool(missing.slice(0, 20), 4, async i => { state.reportComments.set(`${i.number}:${i.comments}`, await state.gh.comments(i.number)); })
+      .then(() => draw(known()), () => draw(known()));
+  }
+  return el('section', { class: 'section' }, el('h2', {}, 'Problems you reported'), list);
 }
 
 // ---------- Overview: the portfolio ----------

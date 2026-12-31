@@ -76,6 +76,19 @@ export class GitHub {
   async headSha(branch) { return (await this.get(`/git/ref/heads/${encodeURIComponent(branch)}`)).object.sha; }
 
   createBranch(name, sha) { return this.post('/git/refs', { ref: `refs/heads/${name}`, sha }); }
+  // A new file on a branch through the contents API (one request; used for report screenshots on factory-reports).
+  putFile(path, base64, message, branch) {
+    return this.put(`/contents/${path.split('/').map(encodeURIComponent).join('/')}`, { message, content: base64, branch });
+  }
+  // The branch, created from main's head when it is missing.
+  async ensureBranch(name, from = 'main') {
+    try { await this.get(`/git/ref/heads/${encodeURIComponent(name)}`); }
+    catch (e) {
+      if (e.status !== 404) throw e;
+      try { await this.createBranch(name, await this.headSha(from)); }
+      catch (e2) { if (e2.status !== 422) throw e2; } // made at the same moment by someone else
+    }
+  }
 
   // Commit several files at once. files: { path: text, otherPath: null (delete) }.
   // parent: the commit the change was made from (default: the branch's head now). When the branch has moved on since,
@@ -131,6 +144,8 @@ export class GitHub {
   }
   // For the KPIs: every command (open and closed) and the closed pull requests, up to 300 of each.
   allIssues(label) { return this.pages(`/issues?labels=${encodeURIComponent(label)}&state=all&sort=created&direction=desc`); }
+  // The CEO's problem reports (all apps, open and closed): one call per refresh.
+  reports(label) { return this.get(`/issues?labels=${encodeURIComponent(label)}&state=all&per_page=100&sort=created&direction=desc`); }
   closedPulls() { return this.pages('/pulls?state=closed&sort=created&direction=desc'); }
 
   pulls() { return this.get('/pulls?state=open&per_page=50'); }
