@@ -2877,11 +2877,12 @@ function minutesSection(plan, scenario) {
     const extra = extraUsd(m.total, b.included_minutes);
     const pill = m.over ? el('span', { class: 'pill bad' }, `Over the included minutes · ≈ ${usdText(extra)} if paid`)
       : m.near ? el('span', { class: 'pill warn' }, 'Over the target') : el('span', { class: 'pill ok' }, 'Within the target');
-    const events = m.events.map(e => el('tr', {}, el('td', {}, shortDay(e.date)), el('td', {}, names[e.app] || e.app || '—'), el('td', {}, e.what || ''), el('td', {}, minutesText(e.minutes))));
+    const events = m.events.map(e => el('tr', {}, el('td', { class: 'ev-date' }, shortDay(e.date)), el('td', { class: 'ev-app' }, names[e.app] || e.app || '—'),
+      el('td', { class: 'ev-what' }, e.what || ''), el('td', { class: 'ev-min' }, minutesText(e.minutes))));
     return el('div', { class: `card minmonth${m.over ? ' over' : m.near ? ' near' : ''}` },
       el('div', { class: 'spread' }, el('h3', {}, monthText(m.month)), el('b', { class: 'nums' }, minutesText(m.total))), el('div', {}, pill),
       m.mismatch ? el('p', { class: 'warntext small' }, `The file says ${minutesText(m.fileTotal)}; its events add up to ${minutesText(m.total)}, which is shown.`) : null,
-      events.length ? table(['Date', 'App', 'What', 'Minutes'], events) : el('p', { class: 'muted small' }, 'No events listed for this month.'));
+      events.length ? el('div', { class: 'evtable' }, table(['Date', 'App', 'What', 'Minutes'], events)) : el('p', { class: 'muted small' }, 'No events listed for this month.'));
   });
   return el('section', { class: 'section' }, ...head,
     el('figure', { class: 'chart' },

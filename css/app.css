@@ -485,7 +485,13 @@ a.dlbutton{display:inline-flex;align-items:center;min-height:44px;padding:0 16px
 .minbar.over{background:var(--bad)}
 .minval{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);font-size:11px;color:var(--ink);white-space:nowrap;font-variant-numeric:tabular-nums}
 .minlabel{position:absolute;bottom:-22px;font-size:12px;color:var(--mute);white-space:nowrap}
-.minmonths{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))}
+.minmonths{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr))}
+.evtable table.kpitable{font-size:14px}
+.evtable table.kpitable th,.evtable table.kpitable td{padding:6px 6px}
+.evtable .ev-date,.evtable .ev-min{white-space:nowrap}
+.evtable .ev-what{overflow-wrap:anywhere}
+.evtable .ev-min,.evtable thead th:last-child{text-align:right}
+@media(max-width:640px){.evtable .ev-min{text-align:left}}
 .minmonth.near{border-left:4px solid var(--warn)}
 .minmonth.over{border-left:4px solid var(--bad)}
 .minmonth .nums{font-variant-numeric:tabular-nums}
