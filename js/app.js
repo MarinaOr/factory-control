@@ -2915,7 +2915,8 @@ function usagePill(sum) {
 const SOURCE_TEXT = {
   billing: 'From GitHub billing.',
   record: 'From the team\'s monthly record.',
-  runs: 'Counted from this month\'s runs (each job rounded up to a minute, as GitHub bills); may differ slightly from GitHub\'s billing page.'
+  runs: 'Counted from this repository\'s runs this month (each job rounded up to a minute, as GitHub bills); may differ slightly from GitHub\'s billing page. ' +
+    'The included minutes are shared by all your private repositories; minutes used by other repositories are not counted here.'
 };
 const PLAN_READ_HELP = 'For GitHub\'s exact figure, give your token the account permission Plan: read (GitHub → Settings → Developer settings → ' +
   'Fine-grained tokens → your token → Account permissions). Until then the app counts the minutes from the runs.';
@@ -2932,7 +2933,7 @@ function usedBlock(u, b, plan) {
   const left = sum.left >= 0 ? `${countText(sum.left)} left` : `${countText(-sum.left)} over the included minutes`;
   const bits = [
     el('p', { class: 'usedline' }, el('b', {}, `Used in ${name}: ${countText(u.used)} of ${countText(b.included_minutes)} minutes (${Math.round(sum.pct)}%)`),
-      ` · ${left} · on pace for about ${countText(sum.projected)} by ${days} ${name}`, usagePill(sum) ? ' ' : null, usagePill(sum)),
+      ` · ${left}`, sum.early ? '' : ` · on pace for about ${countText(sum.projected)} by ${days} ${name}`, usagePill(sum) ? ' ' : null, usagePill(sum)),
     el('p', { class: 'muted small' }, SOURCE_TEXT[u.source] || '')
   ];
   if (u.billing) {

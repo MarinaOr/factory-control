@@ -53,9 +53,11 @@ export function recordMinutesByMonth(jsonlText) {
 }
 
 // ---------- counted from the runs ----------
-// A job's billed minutes: rounded up to a whole minute, at least 1; 0 when skipped, never started or not finished.
+// A job's billed minutes: rounded up to a whole minute, at least 1; 0 when skipped, never started or not finished, or
+// when it never got a runner (runner_name present but empty or null: cancelled while queued), as scripts/cost-watch.py.
 export function jobMinutes(job) {
   if (!job || job.conclusion === 'skipped' || !job.started_at || !job.completed_at) return 0;
+  if ('runner_name' in job && !job.runner_name) return 0;
   const seconds = (Date.parse(job.completed_at) - Date.parse(job.started_at)) / 1000;
   if (!Number.isFinite(seconds)) return 0;
   return Math.max(1, Math.ceil(seconds / 60));
@@ -83,12 +85,15 @@ export function runsMinutes(runsWithJobs) {
 }
 
 // ---------- the month's pace ----------
-// The month and the day are UTC's (GitHub's billing months). projected: what is used so far, at the same pace to the end.
+// The month is UTC's (GitHub's billing months). projected: what is used so far ÷ the elapsed part of the month (to the
+// millisecond). Under one day into the month the pace says too little: early is true and there is no warning.
 export function usageSummary({ used, included, target, today }) {
-  const day = today.getUTCDate();
-  const days = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 0)).getUTCDate();
-  const projected = (used / day) * days;
-  return { used, left: included - used, pct: included > 0 ? (used / included) * 100 : 0, projected, over: projected > included, near: projected > target };
+  const start = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1), end = Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 1);
+  const elapsed = today.getTime() - start, fraction = elapsed / (end - start);
+  const projected = fraction > 0 ? used / fraction : used;
+  const early = elapsed < 86400000;
+  return { used, left: included - used, pct: included > 0 ? (used / included) * 100 : 0, projected,
+    over: !early && projected > included, near: !early && projected > target, early };
 }
 
 export const utcMonth = d => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
@@ -120,7 +125,8 @@ async function listRuns(gh, month) {
 async function runJobs(gh, id) {
   const jobs = [];
   for (let page = 1; page <= 5; page++) {
-    const r = await gh.get(`/actions/runs/${id}/jobs?per_page=100&page=${page}`);
+    // filter=all: every attempt's jobs, since a re-run's earlier attempts were billed too.
+    const r = await gh.get(`/actions/runs/${id}/jobs?filter=all&per_page=100&page=${page}`);
     const batch = r?.jobs || [];
     jobs.push(...batch);
     if (batch.length < 100 || (Number.isFinite(r.total_count) && jobs.length >= r.total_count)) break;
