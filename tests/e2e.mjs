@@ -168,6 +168,10 @@ const lose = { left: 0, after: null };
 // MODEL-2-1: reads of the agent files on main (.claude/agents/<id>.md), as blobs or through the contents API.
 const agentReads = { blobs: 0, contents: 0 };
 
+// AM-1: GitHub billing for the CEO's account (403 until the token has "Plan: read"), and the Factory repo's Actions runs
+// with their jobs (empty except in the AM steps). Reads of each, for the AM checks.
+const amBilling = { status: 403, items: [] }, ciRuns = [], amReads = { billing: 0, runs: 0, jobs: 0 };
+
 // A list as GitHub pages it (MF-9-6): per_page (default 30, at most 100) and page (from 1), oldest first, with a Link header
 // naming the next, last, first and prev pages.
 function paginate(list, query, path) {
@@ -184,6 +188,11 @@ function paginate(list, query, path) {
 function api(method, path, query, body) {
   const R = '/repos/o/Factory';
   if (path === '/user') return [200, { login: 'ceo' }];
+  if (path === '/users/ceo/settings/billing/usage') {
+    amReads.billing++;
+    if (amBilling.status !== 200) return [amBilling.status, { message: 'Resource not accessible by personal access token' }];
+    return [200, { usageItems: amBilling.items.filter(i => i.date.startsWith(`${query.get('year')}-${String(query.get('month')).padStart(2, '0')}`)) }];
+  }
   if (!path.startsWith(R)) return [404, { message: 'Not Found' }];
   const p = decodeURIComponent(path.slice(R.length)); let m;
   if (p === '') return [200, { full_name: 'o/Factory', private: true, default_branch: 'main', permissions: { push: true } }];
@@ -257,7 +266,17 @@ function api(method, path, query, body) {
   if (p === '/pulls') { const state = query.get('state') || 'open'; return paginate(pulls.filter(x => state === 'all' || x.state === state), query, `${R}/pulls`); }
   if ((m = /^\/pulls\/(\d+)$/.exec(p))) return [200, pulls.find(x => x.number === +m[1])];
   if ((m = /^\/pulls\/(\d+)\/merge$/.exec(p))) { const pr = pulls.find(x => x.number === +m[1]); pr.state = 'closed'; merged.push(pr.number); return [200, { merged: true }]; }
-  if (p === '/actions/runs') return [200, { workflow_runs: [] }];
+  if (p === '/actions/runs') {
+    amReads.runs++;
+    const from = (query.get('created') || '').replace(/^>=/, ''), list = ciRuns.filter(r => !from || r.created_at.slice(0, 10) >= from).map(({ jobs, ...r }) => r);
+    const per = Math.min(100, Number(query.get('per_page')) || 30), page = Number(query.get('page')) || 1;
+    return [200, { total_count: list.length, workflow_runs: list.slice((page - 1) * per, page * per) }];
+  }
+  if ((m = /^\/actions\/runs\/(\d+)\/jobs$/.exec(p))) {
+    amReads.jobs++;
+    const r = ciRuns.find(x => x.id === +m[1]);
+    return r ? [200, { total_count: r.jobs.length, jobs: r.jobs }] : [404, { message: 'Not Found' }];
+  }
   return [404, { message: `fake: no route for ${method} ${p}` }];
 }
 
@@ -2481,6 +2500,138 @@ await step('QQ-R2-4: a question the team went ahead on by assumption is open, ma
     await p2.context().close();
     branchFrom('app/recipe-planner', 'app/recipe-planner', { [RP]: old }, 'recipe planner questions back');
   }
+});
+
+// ---------- Actions minutes used (AM-3, AM-4, AM-5) ----------
+// Invented figures (AM-6). The pages run on a fixed clock, 10 Jan 2027 12:00 UTC, so "this month" is January 2027 and the
+// pace is 31/10 of what is used. A plan of our own (3,000 included, 2,700 target) replaces whatever main holds, and the
+// team's record (metrics/ci-minutes.jsonl) joins runs.jsonl on factory-metrics; both are put back afterwards.
+// DOM contract chosen for these steps: the minutes are in the Plan's section.section with the h2 "GitHub Actions minutes
+// per month"; each month's used bar is an element with class "used" inside .minplot, whose title names its minutes
+// (minutesText, e.g. "65 min") and the word "used"; the legend shows "Used"; the per-app figures are a <table>.
+// The Overview's line is a link to #plan.
+const AM_CLOCK = new Date('2027-01-10T12:00:00Z');
+const AM_PLAN = JSON.stringify({ as_of: '2027-01-05', budget: { included_minutes: 3000, target_minutes: 2700, monthly_usd_limit: 4 },
+  assumptions: ['Invented for the e2e.'],
+  apps: [{ slug: 'tidy-tasks', name: 'Tidy Tasks', scenario: 'fast',
+    milestones: [{ gate: 'G3', scenario: 'fast', date: '2027-02-20', earliest: '2027-02-10', latest: '2027-03-01' }],
+    tasks: [{ id: 'tt-build', label: 'Build', kind: 'build', start: '2027-01-06', end: '2027-02-20', depends_on: [], minutes: 900 }] }],
+  minutes_by_month: [{ month: '2026-12', scenario: 'fast', events: [], total: 100 }, { month: '2027-01', scenario: 'fast', events: [], total: 900 }] }, null, 2);
+const CI_MINUTES = [
+  { month: '2026-12', minutes: 40, billed: 'yes', app: 'tidy-tasks', workflow: 'ci', job_id: 7001 },
+  { month: '2026-12', minutes: 25, billed: 'yes', app: 'company', workflow: 'factory-command', job_id: 7002 },
+  { month: '2026-12', minutes: 40, billed: 'yes', app: 'tidy-tasks', workflow: 'ci', job_id: 7001 }, // written twice: counted once
+  { month: '2026-12', minutes: 15, billed: 'no', app: 'company', workflow: 'ci', job_id: 7003 } // the public repo: free
+].map(o => JSON.stringify(o)).join('\n') + '\nnot json\n';
+const ciJob = (id, name, seconds, conclusion = 'success') => ({ id, name, status: 'completed', conclusion,
+  started_at: '2027-01-05T10:00:00Z', completed_at: new Date(Date.parse('2027-01-05T10:00:00Z') + seconds * 1000).toISOString() });
+// January: 120 + 91 + 1 (+ a skipped job) in run 601, 100 in run 602: 312 minutes; run 603 is still going; run 590 is December's.
+const CI_RUNS = () => [
+  { id: 601, run_attempt: 1, status: 'completed', conclusion: 'success', created_at: '2027-01-05T10:00:00Z', name: 'CI',
+    jobs: [ciJob(1, 'Gates (tidy-tasks)', 7199), ciJob(2, 'Mutation (budget-buddy, 1/2)', 5401), ciJob(3, 'Unit tests', 59), ciJob(4, 'Root readers (tidy-tasks)', 30, 'skipped')] },
+  { id: 602, run_attempt: 1, status: 'completed', conclusion: 'success', created_at: '2027-01-08T09:00:00Z', name: 'CI', jobs: [ciJob(5, 'Root readers (tidy-tasks)', 5999)] },
+  { id: 603, run_attempt: 1, status: 'in_progress', conclusion: null, created_at: '2027-01-10T11:50:00Z', name: 'CI', jobs: [] },
+  { id: 590, run_attempt: 1, status: 'completed', conclusion: 'success', created_at: '2026-12-30T09:00:00Z', name: 'CI', jobs: [ciJob(6, 'Unit tests', 600)] }
+];
+const minutesPart = pg => section(pg, 'GitHub Actions minutes per month');
+async function amPage(hash) {
+  const p = await newPage({ timezoneId: 'Europe/Copenhagen', locale: 'en-GB', viewport: { width: 1280, height: 900 } });
+  await p.clock.setFixedTime(AM_CLOCK);
+  await p.goto(URL0);
+  await p.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+  await p.goto(URL0 + hash); await p.reload();
+  await synced(p);
+  return p;
+}
+const amPlanBefore = filesAt('main').has('company/plan.json') ? textAt('main', 'company/plan.json') : null;
+const amSeed = ({ plan = AM_PLAN } = {}) => {
+  branchFrom('main', 'main', { 'company/plan.json': plan }, 'plan for the AM steps');
+  refs.set('factory-metrics', putCommit(putTree(new Map([[RUNS_PATH, putBlob(runsText)], ['metrics/ci-minutes.jsonl', putBlob(CI_MINUTES)]])), [], 'chore(metrics): CI minutes'));
+  ciRuns.splice(0, ciRuns.length, ...CI_RUNS());
+};
+const amRestore = () => {
+  branchFrom('main', 'main', { 'company/plan.json': amPlanBefore }, 'plan back');
+  putMetrics(); ciRuns.length = 0; Object.assign(amBilling, { status: 403, items: [] });
+};
+
+await step('AM-3 / AM-5: without billing access, January is counted from its runs and December comes from the team\'s record', async () => {
+  amSeed();
+  const p = await amPage('#plan');
+  try {
+    const part = minutesPart(p);
+    await part.getByText('Used in January: 312 of 3,000 minutes (10%)', { exact: false }).waitFor({ timeout: 15000 });
+    const text = (await part.innerText()).replace(/\s+/g, ' ');
+    assert.match(text, /2,688 left/, text);
+    const pace = /on pace for about ([\d,]+) by 31 January/.exec(text);
+    assert.ok(pace, `the pace line:\n${text}`);
+    const projected = Number(pace[1].replace(/,/g, ''));
+    assert.ok(projected >= 1013 && projected <= 1023, `R-3: 312 ÷ (9.5 of 31 days) ≈ 1,018, not ${projected}`);
+    assert.doesNotMatch(text, /On pace to go over/, 'within the included minutes and the target: no pill');
+    // R-4: the included minutes are account-wide; the count is this repository's runs only.
+    assert.match(text, /this repository[’']s runs/, text);
+    assert.match(text, /each job rounded up to a minute, as GitHub bills\); may differ slightly from GitHub[’']s billing page/);
+    // AM-5: how to get GitHub's exact figure.
+    assert.match(text, /give your token the account permission Plan: read/);
+    assert.match(text, /Until then the app counts the minutes from the runs/);
+    // The bars: December's 65 from the record (a line written twice counts once, free minutes don't count), January's 312.
+    await part.getByText('Used', { exact: true }).first().waitFor();
+    const titles = await part.locator('.minplot .used').evaluateAll(ns => ns.map(n => n.getAttribute('title') || ''));
+    assert.ok(titles.some(t => /\b65 min\b/.test(t) && /used/i.test(t)), `December's used bar:\n${titles.join('\n')}`);
+    assert.ok(titles.some(t => /\b312 min\b/.test(t) && /used/i.test(t)), `January's used bar:\n${titles.join('\n')}`);
+    assert.ok(!titles.some(t => /\b322 min\b/.test(t)), 'December\'s run (590) is not counted in January');
+    // Per app this month: 220 for Tidy Tasks, 91 for Budget Buddy, 1 for the company.
+    const rows = (await part.locator('table tr').allInnerTexts()).map(r => r.replace(/\s+/g, ' ').trim());
+    for (const [app, n] of [[/Tidy Tasks|tidy-tasks/, '220'], [/Budget Buddy|budget-buddy/, '91'], [/[Cc]ompany/, '1']])
+      assert.ok(rows.some(r => app.test(r) && new RegExp(`\\b${n}\\b`).test(r)), `${app} ${n}:\n${rows.join('\n')}`);
+    assert.match(text, /in progress|still running/i, 'the run still going is named');
+    assert.ok(amReads.jobs >= 2, 'the completed runs were read job by job');
+    await p.screenshot({ path: join(SHOTS, 'minutes-used.png'), fullPage: true });
+  } finally { await p.context().close(); }
+});
+
+await step('AM-4: the Overview says how many Actions minutes are used this month; the line opens the Plan', async () => {
+  const p = await amPage('#overview');
+  try {
+    const line = p.getByRole('link', { name: /Actions: 312 of 3,000 minutes used in January \(10%\)/ });
+    await line.waitFor({ timeout: 15000 });
+    assert.doesNotMatch(await line.innerText(), /On pace to go over/);
+    await line.click();
+    await p.waitForFunction(() => location.hash === '#plan');
+    await p.getByRole('heading', { name: 'Plan', level: 1 }).waitFor();
+  } finally { await p.context().close(); }
+});
+
+await step('AM-3 / AM-4: with billing access, January is GitHub\'s billing figure, with its cost, and the pace warns', async () => {
+  Object.assign(amBilling, { status: 200, items: [
+    { date: '2027-01-04', product: 'actions', sku: 'Actions Linux', quantity: 2000, unitType: 'Minutes', pricePerUnit: 0.008, grossAmount: 16, discountAmount: 16, netAmount: 0, repositoryName: 'o/Factory' },
+    { date: '2027-01-06', product: 'Actions', sku: 'Actions Linux', quantity: 790, unitType: 'Minutes', pricePerUnit: 0.008, grossAmount: 6.32, discountAmount: 6.32, netAmount: 0, repositoryName: 'o/tidy-tasks' },
+    { date: '2027-01-06', product: 'actions', sku: 'Actions storage', quantity: 3, unitType: 'GigabyteHours', pricePerUnit: 0.25, grossAmount: 0.75, discountAmount: 0.75, netAmount: 0, repositoryName: 'o/Factory' },
+    { date: '2027-01-01', product: 'copilot', sku: 'Copilot', quantity: 1, unitType: 'UserMonths', pricePerUnit: 10, grossAmount: 10, discountAmount: 0, netAmount: 10 }
+  ] });
+  const p = await amPage('#plan');
+  try {
+    const part = minutesPart(p);
+    await part.getByText('Used in January: 2,790 of 3,000 minutes (93%)', { exact: false }).waitFor({ timeout: 15000 });
+    const text = (await part.innerText()).replace(/\s+/g, ' ');
+    assert.match(text, /210 left/);
+    assert.match(text, /From GitHub billing/);
+    assert.doesNotMatch(text, /this repository[’']s runs|Plan: read/, 'billing is the source: no counting note, no permission help');
+    assert.match(text, /Cost this month: \$0\.00 \(gross \$22\.32, covered by your plan\)/, 'storage and Copilot are not Actions minutes');
+    await part.locator('.pill.bad', { hasText: 'On pace to go over the included minutes' }).first().waitFor();
+    await p.goto(URL0 + '#overview');
+    const line = p.getByRole('link', { name: /Actions: 2,790 of 3,000 minutes used in January \(93%\)/ });
+    await line.waitFor({ timeout: 15000 });
+    await line.locator('.pill.bad', { hasText: 'On pace to go over the included minutes' }).waitFor();
+  } finally { await p.context().close(); }
+});
+
+await step('AM-3: without a plan file, the Plan screen still shows the minutes used', async () => {
+  amSeed({ plan: null });
+  Object.assign(amBilling, { status: 403, items: [] });
+  const p = await amPage('#plan');
+  try {
+    await p.getByText(/Used in January: 312\b/).first().waitFor({ timeout: 15000 });
+  } finally { await p.context().close(); amRestore(); }
 });
 
 await step('TH-2-13 / ACC-5-3 / PL-2: from 900px all eleven sections show in one row, with no More', async () => {

@@ -15,6 +15,7 @@ import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from 
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
 import { parsePlan, scenarios, ganttRows, monthTotals, milestoneTable, nextMilestone, dropList, nextDrop, budgetOf, extraUsd, dayNumber, dateOfDay, PRICE_PER_MINUTE } from './plan.js';
+import { minutesUsed, usageSummary } from './minutes.js';
 import { parseRuns, changesFrom, storyKpis, parseResources, summarise, formatCount, formatMinutes, formatHours, formatPercent, formatCost, kindName } from './kpi.js';
 
 // ---------- small helpers ----------
@@ -264,6 +265,7 @@ function viewOverview() {
       el('h2', {}, d.waiting.length ? `Waiting for you: ${d.waiting.length}` : reportRows.length ? 'For your attention' : 'Nothing is waiting for you'),
       ...(waiting.length ? waiting : [el('p', { class: 'muted' }, 'Nothing needs your answer or approval right now.')]), ...reportRows),
     planLine(),
+    minutesLine(),
     portfolio(),
     el('section', { class: 'section duo' }, performanceCard(), qualityCard(), moneyCard()),
     el('p', { class: 'muted', style: 'margin-top:32px;max-width:62ch' }, s.meaning, ' Includes products still on their branches.'),
@@ -2889,6 +2891,65 @@ function loadPlan() {
   return promise;
 }
 
+// AM: the Actions minutes actually used, read once per load of the company (Refresh reads them again), by the Plan and
+// the Overview. GitHub API calls only: reading them costs no Actions minutes.
+function loadMinutes() {
+  const d = state.data;
+  if (state.minutes?.data === d) return state.minutes.promise;
+  let storage = null;
+  try { storage = window.localStorage; } catch { /* private mode: runs are counted each time */ }
+  const promise = minutesUsed(state.gh, { today: new Date(), storage });
+  state.minutes = { data: d, promise, value: null, error: null };
+  const mine = state.minutes;
+  promise.then(v => { mine.value = v; }, e => { mine.error = e; if (state.minutes === mine) state.minutes = null; }); // tried again next time
+  return promise;
+}
+const MONTH_FULL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const monthName = ym => MONTH_FULL[Number(ym.slice(5, 7)) - 1];
+const countText = n => Math.round(n).toLocaleString('en-US');
+// The pace of this month against the included minutes and the target, from usageSummary.
+function usagePill(sum) {
+  return sum.over ? el('span', { class: 'pill bad' }, 'On pace to go over the included minutes')
+    : sum.near ? el('span', { class: 'pill warn' }, 'On pace to go over the target') : null;
+}
+const SOURCE_TEXT = {
+  billing: 'From GitHub billing.',
+  record: 'From the team\'s monthly record.',
+  runs: 'Counted from this repository\'s runs this month (each job rounded up to a minute, as GitHub bills); may differ slightly from GitHub\'s billing page. ' +
+    'The included minutes are shared by all your private repositories; minutes used by other repositories are not counted here.'
+};
+const PLAN_READ_HELP = 'For GitHub\'s exact figure, give your token the account permission Plan: read (GitHub → Settings → Developer settings → ' +
+  'Fine-grained tokens → your token → Account permissions). Until then the app counts the minutes from the runs.';
+function appName(slug, plan) {
+  if (slug === 'company') return 'Company (shared checks)';
+  return plan?.apps?.find(a => a.slug === slug)?.name || state.data?.products?.find(p => p.slug === slug)?.name || slug;
+}
+// AM-3: "Used in January: 312 of 3,000 minutes (10%) · 2,688 left · on pace for about 967 by 31 January", where the
+// figure comes from, the cost with billing, and the minutes per app.
+function usedBlock(u, b, plan) {
+  const now = new Date(), sum = usageSummary({ used: u.used, included: b.included_minutes, target: b.target_minutes, today: now });
+  const days = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
+  const name = monthName(u.month);
+  const left = sum.left >= 0 ? `${countText(sum.left)} left` : `${countText(-sum.left)} over the included minutes`;
+  const bits = [
+    el('p', { class: 'usedline' }, el('b', {}, `Used in ${name}: ${countText(u.used)} of ${countText(b.included_minutes)} minutes (${Math.round(sum.pct)}%)`),
+      ` · ${left}`, sum.early ? '' : ` · on pace for about ${countText(sum.projected)} by ${days} ${name}`, usagePill(sum) ? ' ' : null, usagePill(sum)),
+    el('p', { class: 'muted small' }, SOURCE_TEXT[u.source] || '')
+  ];
+  if (u.billing) {
+    const covered = u.billing.net < 0.005 ? ', covered by your plan' : u.billing.discount >= 0.005 ? `, ${usdText(u.billing.discount)} covered by your plan` : '';
+    bits.push(el('p', { class: 'small' }, `Cost this month: ${usdText(u.billing.net)} (gross ${usdText(u.billing.gross)}${covered})`));
+  }
+  if (u.billingRefused) bits.push(el('p', { class: 'muted small' }, PLAN_READ_HELP));
+  if (u.inProgress) bits.push(el('p', { class: 'muted small' }, u.inProgress === 1 ? '1 run is still in progress and is not counted yet.' : `${u.inProgress} runs are still in progress and are not counted yet.`));
+  if (u.truncated) bits.push(el('p', { class: 'warntext small' }, 'This month has more than 1,000 runs: only the newest 1,000 are counted, so the real figure is higher.'));
+  if (u.recordBad) bits.push(el('p', { class: 'warntext small' }, `${u.recordBad === 1 ? '1 line' : `${u.recordBad} lines`} of the team's record could not be read and ${u.recordBad === 1 ? 'was' : 'were'} skipped.`));
+  const apps = Object.entries(u.byApp || {}).sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0]));
+  if (apps.length) bits.push(el('div', { class: 'usedapps' }, el('h3', {}, `Per app in ${name}`),
+    table(['App', 'Minutes'], apps.map(([slug, n]) => el('tr', {}, el('th', { scope: 'row' }, appName(slug, plan)), el('td', { class: 'ev-min' }, countText(n)))))));
+  return el('div', { class: 'usedbox' }, bits);
+}
+
 // "3 Feb", with the year when it is not this year.
 function shortDay(iso, withYear = iso.slice(0, 4) !== today().slice(0, 4)) {
   const [y, m, day] = iso.split('-').map(Number);
@@ -2991,43 +3052,59 @@ function installSection(plan, scenario) {
     cards.length ? el('div', { class: 'installs' }, cards) : el('p', { class: 'muted' }, 'The plan has no first preview or test drops for this scenario yet.'));
 }
 
-// Actions minutes per month against the included minutes and the target.
-function minutesSection(plan, scenario) {
-  const months = monthTotals(plan, scenario), b = budgetOf(plan);
+// Actions minutes per month: the plan's estimates against the included minutes and the target, and beside each the
+// minutes actually used (AM-3). used: { value } once read, { error } when it failed, {} while reading. Without a plan
+// (plan null), the used minutes alone.
+function minutesSection(plan, scenario, used = {}) {
+  const months = plan ? monthTotals(plan, scenario) : [], b = budgetOf(plan || {}), u = used.value || null;
   const head = [el('h2', {}, 'GitHub Actions minutes per month'),
     el('p', { class: 'muted small' }, `Your plan includes ${minutesText(b.included_minutes)} a month; the target is ${minutesText(b.target_minutes)}, to keep a margin. ` +
-      `Minutes over the included ones are priced at $${PRICE_PER_MINUTE} a minute (an assumption: Linux runners). Your limit is $${b.monthly_usd_limit} a month.`)];
-  if (!months.length) return el('section', { class: 'section' }, ...head, el('p', { class: 'muted' }, 'No minutes estimated in this scenario.'));
-  const max = Math.max(b.included_minutes * 1.15, ...months.map(m => m.total));
+      `Minutes over the included ones are priced at $${PRICE_PER_MINUTE} a minute (an assumption: Linux runners). Your limit is $${b.monthly_usd_limit} a month.`),
+    u ? usedBlock(u, b, plan)
+      : used.error ? el('p', { class: 'warntext small', role: 'alert' }, `The minutes used could not be read: ${errText(used.error)} Press Refresh to try again.`)
+        : el('p', { class: 'muted small', role: 'status' }, 'Reading the minutes used…')];
+  const usedMonths = u ? u.months : {};
+  const cols = [...new Set([...months.map(m => m.month), ...Object.keys(usedMonths)])].sort();
+  if (!cols.length) return el('section', { class: 'section' }, ...head, el('p', { class: 'muted' }, plan ? 'No minutes estimated in this scenario.' : 'No minutes used yet.'));
+  const byMonth = new Map(months.map(m => [m.month, m]));
+  const max = Math.max(b.included_minutes * 1.15, ...months.map(m => m.total), ...Object.values(usedMonths));
   const pctOf = v => `${(v / max) * 100}%`;
   const plot = el('div', { class: 'minplot', 'aria-hidden': 'true' },
     el('span', { class: 'mline included', style: `bottom:${pctOf(b.included_minutes)}` }, el('span', {}, `${b.included_minutes.toLocaleString('en-US')} included`)),
     el('span', { class: 'mline target', style: `bottom:${pctOf(b.target_minutes)}` }, el('span', {}, `${b.target_minutes.toLocaleString('en-US')} target`)),
-    months.map(m => el('div', { class: 'mincol' },
-      el('div', { class: 'minbars' }, el('span', { class: `minbar${m.over ? ' over' : m.near ? ' near' : ''}`, style: `height:${pctOf(m.total)}`, title: `${monthText(m.month)}: ${minutesText(m.total)}` },
-        el('span', { class: 'minval' }, m.total.toLocaleString('en-US')))),
-      el('span', { class: 'minlabel' }, `${MONTHS[Number(m.month.slice(5, 7)) - 1]}${m.month.slice(5, 7) === '01' ? ` ${m.month.slice(2, 4)}` : ''}`))));
+    cols.map(month => {
+      const m = byMonth.get(month), spent = usedMonths[month];
+      const est = m ? el('span', { class: `minbar${m.over ? ' over' : m.near ? ' near' : ''}`, style: `height:${pctOf(m.total)}`, title: `${monthText(month)}: ${minutesText(m.total)} estimated` },
+        el('span', { class: 'minval' }, m.total.toLocaleString('en-US'))) : null;
+      const bar = spent !== undefined ? el('span', { class: 'minbar used', style: `height:${pctOf(spent)}`, title: `${monthText(month)}: ${minutesText(spent)} used` },
+        m ? null : el('span', { class: 'minval' }, countText(spent))) : null;
+      return el('div', { class: `mincol${est && bar ? ' both' : ''}` }, el('div', { class: 'minbars' }, est, bar),
+        el('span', { class: 'minlabel' }, `${MONTHS[Number(month.slice(5, 7)) - 1]}${month.slice(5, 7) === '01' ? ` ${month.slice(2, 4)}` : ''}`));
+    }));
   const over = months.filter(m => m.over).length, near = months.filter(m => m.near && !m.over).length;
-  const caption = over ? `${over} ${over === 1 ? 'month goes' : 'months go'} over the included minutes.`
+  const caption = !months.length ? 'The minutes used per month.' : over ? `${over} ${over === 1 ? 'month goes' : 'months go'} over the included minutes.`
     : near ? `${near} ${near === 1 ? 'month goes' : 'months go'} over the target, but stays within the included minutes.` : 'Every month stays within the target.';
-  const names = Object.fromEntries(plan.apps.map(a => [a.slug, a.name || a.slug]));
+  const names = Object.fromEntries((plan?.apps || []).map(a => [a.slug, a.name || a.slug]));
   const details = months.map(m => {
     const extra = extraUsd(m.total, b.included_minutes);
     const pill = m.over ? el('span', { class: 'pill bad' }, `Over the included minutes · ≈ ${usdText(extra)} if paid`)
       : m.near ? el('span', { class: 'pill warn' }, 'Over the target') : el('span', { class: 'pill ok' }, 'Within the target');
     const events = m.events.map(e => el('tr', {}, el('td', { class: 'ev-date' }, shortDay(e.date)), el('td', { class: 'ev-app' }, names[e.app] || e.app || '—'),
       el('td', { class: 'ev-what' }, e.what || ''), el('td', { class: 'ev-min' }, minutesText(e.minutes))));
+    const spent = usedMonths[m.month];
     return el('div', { class: `card minmonth${m.over ? ' over' : m.near ? ' near' : ''}` },
       el('div', { class: 'spread' }, el('h3', {}, monthText(m.month)), el('b', { class: 'nums' }, minutesText(m.total))), el('div', {}, pill),
+      spent !== undefined ? el('p', { class: 'small' }, `Used: ${minutesText(spent)}${u && m.month === u.month ? ' so far' : ''}`) : null,
       m.mismatch ? el('p', { class: 'warntext small' }, `The file says ${minutesText(m.fileTotal)}; its events add up to ${minutesText(m.total)}, which is shown.`) : null,
       events.length ? el('div', { class: 'evtable' }, table(['Date', 'App', 'What', 'Minutes'], events)) : el('p', { class: 'muted small' }, 'No events listed for this month.'));
   });
+  const legend = el('div', { class: 'legend small' },
+    months.length ? [el('span', {}, el('span', { class: 'swatch minbar' }), ' Within the target'), el('span', {}, el('span', { class: 'swatch minbar near' }), ' Over the target'),
+      el('span', {}, el('span', { class: 'swatch minbar over' }), ' Over the included minutes')] : null,
+    u ? el('span', {}, el('span', { class: 'swatch minbar used' }), ' ', el('span', {}, 'Used')) : null);
   return el('section', { class: 'section' }, ...head,
-    el('figure', { class: 'chart' },
-      el('div', { class: 'legend small' }, el('span', {}, el('span', { class: 'swatch minbar' }), ' Within the target'), el('span', {}, el('span', { class: 'swatch minbar near' }), ' Over the target'),
-        el('span', {}, el('span', { class: 'swatch minbar over' }), ' Over the included minutes')),
-      el('div', { class: 'plotwrap' }, plot), el('figcaption', { class: 'small' }, caption)),
-    el('div', { class: 'minmonths' }, details));
+    el('figure', { class: 'chart' }, legend, el('div', { class: 'plotwrap' }, plot), el('figcaption', { class: 'small' }, caption)),
+    details.length ? el('div', { class: 'minmonths' }, details) : null);
 }
 
 function listSection(title, items, empty) {
@@ -3051,17 +3128,25 @@ function viewPlan(params) {
   const switcher = el('div', { class: 'chips', role: 'group', 'aria-label': 'Scenario' });
   const body = el('div', {}, el('p', { class: 'muted pad', role: 'status' }, 'Reading the plan…'));
   $('view').setAttribute('aria-busy', 'true');
+  // AM-3: the minutes used are read beside the plan; their section is drawn again once they arrive.
+  let used = {}, minutesEl = null, minutesArgs = [null, null];
+  const minutesPart = (plan, scenario) => { minutesArgs = [plan, scenario]; minutesEl = minutesSection(plan, scenario, used); return minutesEl; };
+  const usedArrived = next => {
+    used = next;
+    if (minutesEl?.isConnected) { const fresh = minutesSection(...minutesArgs, used); minutesEl.replaceWith(fresh); minutesEl = fresh; }
+  };
+  loadMinutes().then(value => usedArrived({ value }), error => usedArrived({ error }));
   const draw = v => {
     $('view').removeAttribute('aria-busy');
     if (v.missing) {
       body.replaceChildren(el('div', { class: 'card notice' }, el('p', {}, 'No plan yet. Ask the project manager for one.'),
-        el('div', { class: 'row' }, el('button', { type: 'button', onclick: e => askForPlan(e.currentTarget) }, 'Ask the project manager'))));
+        el('div', { class: 'row' }, el('button', { type: 'button', onclick: e => askForPlan(e.currentTarget) }, 'Ask the project manager'))), minutesPart(null, null));
       return;
     }
     if (v.problem) {
       body.replaceChildren(el('div', { class: 'card blocks', role: 'alert' }, el('h3', {}, 'The plan could not be read'), el('p', {}, v.problem),
         el('div', { class: 'row' }, el('a', { href: ghBlob('main', PLAN_PATH), target: '_blank', rel: 'noopener' }, 'Open the file on GitHub'),
-          el('button', { class: 'ghost small', type: 'button', onclick: e => askForPlan(e.currentTarget, v.problem) }, 'Ask the project manager to fix it'))));
+          el('button', { class: 'ghost small', type: 'button', onclick: e => askForPlan(e.currentTarget, v.problem) }, 'Ask the project manager to fix it'))), minutesPart(null, null));
       return;
     }
     const plan = v.plan, all = scenarios(plan);
@@ -3073,7 +3158,7 @@ function viewPlan(params) {
         milestonesSection(plan, all.filter(s => s === 'fast' || s === 'current')),
         installSection(plan, scenario),
         ganttSection(plan, scenario),
-        minutesSection(plan, scenario),
+        minutesPart(plan, scenario),
         el('div', { class: 'planlists' },
           listSection('Decisions for you', plan.decisions_for_ceo, 'Nothing to decide.'),
           listSection('Risks', plan.risks, 'No risks listed.'),
@@ -3086,7 +3171,7 @@ function viewPlan(params) {
   };
   loadPlan().then(draw, e => {
     $('view').removeAttribute('aria-busy');
-    body.replaceChildren(el('p', { class: 'muted' }, `The plan could not be read. Press Refresh. (${errText(e)})`));
+    body.replaceChildren(el('p', { class: 'muted' }, `The plan could not be read. Press Refresh. (${errText(e)})`), minutesPart(null, null));
   });
   return el('div', { class: 'plan' }, el('h1', {}, 'Plan'), intro, switcher, body);
 }
@@ -3106,6 +3191,24 @@ function planLine() {
     line.replaceChildren(el('b', {}, 'Next milestone: '), `${next.app} ${GATE_NAME[next.gate]} ~${shortDay(next.date)} (${scenarioName(next.scenario).toLowerCase()})`, el('span', { class: 'muted small' }, ' · See the plan'));
     line.hidden = false;
   }, () => {}), 0);
+  return line;
+}
+
+// AM-4: the Overview's line on the Actions minutes used this month, under the plan line. It opens the Plan.
+function minutesLine() {
+  const line = el('a', { class: 'card planline', href: '#plan', hidden: true });
+  // The included minutes and the target come from the plan when there is one.
+  setTimeout(() => Promise.all([loadMinutes(), loadPlan().catch(() => null)]).then(([u, v]) => {
+    const b = budgetOf(v?.plan || {});
+    const sum = usageSummary({ used: u.used, included: b.included_minutes, target: b.target_minutes, today: new Date() });
+    const pill = usagePill(sum);
+    line.replaceChildren(el('b', {}, 'Actions: '), `${countText(u.used)} of ${countText(b.included_minutes)} minutes used in ${monthName(u.month)} (${Math.round(sum.pct)}%)`,
+      pill ? ' ' : null, pill, el('span', { class: 'muted small' }, ' · See the plan'));
+    line.hidden = false;
+  }, e => {
+    line.replaceChildren(el('b', {}, 'Actions: '), `the minutes used could not be read (${errText(e)})`, el('span', { class: 'muted small' }, ' · See the plan'));
+    line.hidden = false;
+  }), 0);
   return line;
 }
 
