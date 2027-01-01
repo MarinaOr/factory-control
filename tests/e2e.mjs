@@ -2565,9 +2565,11 @@ await step('AM-3 / AM-5: without billing access, January is counted from its run
     const pace = /on pace for about ([\d,]+) by 31 January/.exec(text);
     assert.ok(pace, `the pace line:\n${text}`);
     const projected = Number(pace[1].replace(/,/g, ''));
-    assert.ok(projected >= 960 && projected <= 970, `312 / 10 × 31 ≈ 967, not ${projected}`);
+    assert.ok(projected >= 1013 && projected <= 1023, `R-3: 312 ÷ (9.5 of 31 days) ≈ 1,018, not ${projected}`);
     assert.doesNotMatch(text, /On pace to go over/, 'within the included minutes and the target: no pill');
-    assert.match(text, /Counted from this month's runs \(each job rounded up to a minute, as GitHub bills\); may differ slightly from GitHub's billing page/);
+    // R-4: the included minutes are account-wide; the count is this repository's runs only.
+    assert.match(text, /this repository[’']s runs/, text);
+    assert.match(text, /each job rounded up to a minute, as GitHub bills\); may differ slightly from GitHub[’']s billing page/);
     // AM-5: how to get GitHub's exact figure.
     assert.match(text, /give your token the account permission Plan: read/);
     assert.match(text, /Until then the app counts the minutes from the runs/);
@@ -2613,7 +2615,7 @@ await step('AM-3 / AM-4: with billing access, January is GitHub\'s billing figur
     const text = (await part.innerText()).replace(/\s+/g, ' ');
     assert.match(text, /210 left/);
     assert.match(text, /From GitHub billing/);
-    assert.doesNotMatch(text, /Counted from this month's runs|Plan: read/, 'billing is the source: no counting note, no permission help');
+    assert.doesNotMatch(text, /this repository[’']s runs|Plan: read/, 'billing is the source: no counting note, no permission help');
     assert.match(text, /Cost this month: \$0\.00 \(gross \$22\.32, covered by your plan\)/, 'storage and Copilot are not Actions minutes');
     await part.locator('.pill.bad', { hasText: 'On pace to go over the included minutes' }).first().waitFor();
     await p.goto(URL0 + '#overview');

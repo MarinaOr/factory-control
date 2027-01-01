@@ -9,7 +9,11 @@
 //   jobMinutes(job), appOfJob(name), runsMinutes(runsWithJobs) → { minutes, byApp, inProgress }   (as the spec)
 //     runsWithJobs: [{ id, run_attempt, status, jobs: [job] }]; a run whose status is not "completed" counts 0.
 //   usageSummary({ used, included, target, today }) → { used, left, pct, projected, over, near }   (as the spec)
-//     today: a Date; the month and the day of the month are UTC. pct is a percentage (10.4 or 10 for 312 of 3,000).
+//     today: a Date; the month is UTC's. pct is a percentage (10.4 or 10 for 312 of 3,000). Review R-3: projected =
+//     used ÷ the elapsed fraction of the month (ms since 00:00 UTC on the 1st ÷ the month's ms); under one day elapsed,
+//     over and near are false (no pill on the 1st).
+//   Review R-1: jobs are listed with filter=all (a re-run's earlier attempts were billed too). Review R-2: a completed
+//     job whose runner_name is present but empty or null never got a runner and counts 0, as scripts/cost-watch.py.
 //   minutesUsed(gh, { today, storage }) → Promise of { month: 'YYYY-MM', source: 'billing' | 'runs', used,
 //     billingRefused, billing: billingMinutes(…) or null, byApp (runs: runsMinutes' byApp; billing: null),
 //     inProgress, months: { 'YYYY-MM': minutes } } — the current UTC month from billing, else counted from the runs;
@@ -28,6 +32,7 @@ const fn = name => (...args) => {
 const billingMinutes = fn('billingMinutes'), recordMinutesByMonth = fn('recordMinutesByMonth'), jobMinutes = fn('jobMinutes'),
   appOfJob = fn('appOfJob'), runsMinutes = fn('runsMinutes'), usageSummary = fn('usageSummary'), minutesUsed = fn('minutesUsed');
 const { GitHub } = await import('../js/github.js');
+import { readFileSync } from 'node:fs';
 const cents = x => Math.round(x * 100) / 100;
 
 // ---------- AM-2 billingMinutes ----------
@@ -97,6 +102,16 @@ test('AM-2: a skipped job, or one that never started or has not finished, is 0 m
   assert.equal(jobMinutes(job(61, { status: 'in_progress', conclusion: null, completed_at: null })), 0);
 });
 
+test('R-2: a job that never got a runner (runner_name empty or null, cancelled while queued) is 0 minutes', () => {
+  for (const runner_name of [null, '']) {
+    assert.equal(jobMinutes(job(61, { conclusion: 'cancelled', runner_name })), 0, JSON.stringify(runner_name));
+  }
+  assert.equal(jobMinutes(job(61, { conclusion: 'cancelled', runner_name: 'GitHub Actions 7' })), 2, 'cancelled after it ran: billed');
+  assert.equal(jobMinutes(job(61, { runner_name: 'GitHub Actions 3' })), 2);
+  assert.deepEqual(runsMinutes([{ id: 1, run_attempt: 1, status: 'completed', jobs: [job(61, { name: 'Gates (tidy-tasks)', conclusion: 'cancelled', runner_name: '' }),
+    job(61, { name: 'Unit tests', runner_name: 'GitHub Actions 3' })] }]), { minutes: 2, byApp: { company: 2 }, inProgress: 0 });
+});
+
 test('AM-2: appOfJob reads the app from Gates (…), Mutation (…, …) and Root readers (…); anything else is "company"', () => {
   assert.equal(appOfJob('Gates (tidy-tasks)'), 'tidy-tasks');
   assert.equal(appOfJob('Mutation (budget-buddy, 2/4)'), 'budget-buddy');
@@ -123,38 +138,58 @@ test('AM-2: runsMinutes adds the jobs of completed runs per app; runs still goin
 const at = iso => new Date(iso);
 const summary = (used, today, included = 3000, target = 2700) => usageSummary({ used, included, target, today: at(today) });
 
-test('AM-2: usageSummary: used, left, percentage and the month\'s pace (31 days)', () => {
+// The pace as review R-3 defines it: used ÷ (ms since 00:00 UTC on the 1st ÷ the UTC month's ms).
+const pace = (used, iso) => {
+  const d = at(iso), start = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), end = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+  return used / ((d.getTime() - start) / (end - start));
+};
+const near1 = (a, b, what) => assert.ok(Math.abs(a - b) < 1, `${what}: ${a}, expected about ${b}`);
+
+test('AM-2 / R-3: usageSummary: used, left, percentage and the pace from the elapsed part of the month (31 days)', () => {
   const s = summary(312, '2027-01-10T12:00:00Z');
   assert.deepEqual([s.used, s.left], [312, 2688]);
   assert.equal(Math.round(s.pct), 10);
-  assert.ok(Math.abs(s.projected - 312 / 10 * 31) < 1, `projected ${s.projected}`);
+  near1(s.projected, 312 / (9.5 / 31), '9.5 days of 31 elapsed');
   assert.deepEqual([s.over, s.near], [false, false]);
 });
 
-test('AM-2: the pace uses the length of the month: 28, 29 and 30 days', () => {
-  const feb = summary(1400, '2027-02-14T09:00:00Z');
-  assert.ok(Math.abs(feb.projected - 2800) < 1, `February 2027: ${feb.projected}`);
+test('AM-2 / R-3: the pace uses the length of the month: 28, 29 and 30 days', () => {
+  const feb = summary(1400, '2027-02-15T00:00:00Z');
+  near1(feb.projected, 2800, 'February 2027, 14 of 28 days');
   assert.deepEqual([feb.over, feb.near], [false, true], 'over the target, within the included minutes');
-  const leap = summary(1000, '2028-02-10T09:00:00Z');
-  assert.ok(Math.abs(leap.projected - 2900) < 1, `February 2028 (29 days): ${leap.projected}`);
+  const leap = summary(1000, '2028-02-11T00:00:00Z');
+  near1(leap.projected, 2900, 'February 2028, 10 of 29 days');
   assert.deepEqual([leap.over, leap.near], [false, true]);
-  const apr = summary(1350, '2027-04-15T09:00:00Z');
-  assert.ok(Math.abs(apr.projected - 2700) < 1, `April (30 days): ${apr.projected}`);
+  const apr = summary(1350, '2027-04-16T00:00:00Z');
+  near1(apr.projected, 2700, 'April, 15 of 30 days');
   assert.equal(apr.near, false, 'exactly the target is not over it');
-  const over = summary(1100, '2027-04-10T09:00:00Z');
-  assert.deepEqual([over.over, over.near], [true, true], `3,300 projected: ${over.projected}`);
+  const over = summary(1100, '2027-04-11T00:00:00Z');
+  near1(over.projected, 3300, 'April, 10 of 30 days');
+  assert.deepEqual([over.over, over.near], [true, true]);
+  const hour = summary(1000, '2027-01-11T06:00:00Z');
+  near1(hour.projected, pace(1000, '2027-01-11T06:00:00Z'), 'the hours count too, not only whole days');
 });
 
-test('AM-2: the day and the month are UTC\'s, whatever the local time zone', () => {
-  // 23:30 UTC on 31 January is already 1 February here (UTC+14): still day 31 of 31, so the pace is what is used.
-  const end = summary(900, '2027-01-31T23:30:00Z');
-  assert.ok(Math.abs(end.projected - 900) < 1, `31 January: ${end.projected}`);
-  // 05:00 on 1 March here is 15:00 UTC on 28 February: day 28 of 28.
+test('AM-2 / R-3: the month is UTC\'s, whatever the local time zone', () => {
+  // 23:30 UTC on 31 January is already 1 February here (UTC+14): still January, nearly all of it elapsed.
+  near1(summary(900, '2027-01-31T23:30:00Z').projected, pace(900, '2027-01-31T23:30:00Z'), '31 January 23:30 UTC');
+  // 05:00 on 1 March here is 15:00 UTC on 28 February.
   const feb = summary(700, '2027-03-01T05:00:00+14:00');
-  assert.ok(Math.abs(feb.projected - 700) < 1, `28 February: ${feb.projected}`);
+  near1(feb.projected, pace(700, '2027-03-01T05:00:00+14:00'), '28 February 15:00 UTC');
+  assert.deepEqual([feb.over, feb.near], [false, false]);
   // 10:00 on 1 January here is 20:00 UTC on 31 December.
-  const dec = summary(310, '2027-01-01T10:00:00+14:00');
-  assert.ok(Math.abs(dec.projected - 310) < 1, `31 December: ${dec.projected}`);
+  near1(summary(310, '2027-01-01T10:00:00+14:00').projected, pace(310, '2027-01-01T10:00:00+14:00'), '31 December 20:00 UTC');
+});
+
+test('R-3: under one day into the month there is no pill: 100 minutes at 06:00 UTC on 1 January', () => {
+  const s = summary(100, '2027-01-01T06:00:00Z');
+  assert.deepEqual([s.used, s.left], [100, 2900]);
+  assert.deepEqual([s.over, s.near], [false, false], `a quarter of a day is too early to warn (projected ${s.projected})`);
+  const late = summary(100, '2027-01-01T23:59:00Z');
+  assert.deepEqual([late.over, late.near], [false, false], 'still under one day');
+  const day2 = summary(100, '2027-01-02T00:00:00Z');
+  near1(day2.projected, 3100, 'one whole day elapsed: the pace counts');
+  assert.equal(day2.over, true);
 });
 
 // ---------- AM-1 minutesUsed: the sources, best first ----------
@@ -190,7 +225,13 @@ function fakeGitHub({ billing = [403, { message: 'Resource not accessible by per
       return reply(200, { total_count: list.length, workflow_runs: list.slice((page - 1) * per, page * per) });
     }
     let m;
-    if ((m = /^\/actions\/runs\/(\d+)\/jobs$/.exec(p))) { const j = jobs(+m[1]); return j ? reply(200, { total_count: j.length, jobs: j }) : reply(404, { message: 'Not Found' }); }
+    if ((m = /^\/actions\/runs\/(\d+)\/jobs$/.exec(p))) {
+      // As GitHub: filter=latest (the default) gives the latest attempt's jobs only; filter=all gives every attempt's.
+      const j = jobs(+m[1]), run = runList.find(r => r.id === +m[1]);
+      if (!j) return reply(404, { message: 'Not Found' });
+      const list = q.get('filter') === 'all' ? j : j.filter(x => (x.run_attempt ?? run?.run_attempt) === run?.run_attempt);
+      return reply(200, { total_count: list.length, jobs: list });
+    }
     return reply(404, { message: `fake: no route for ${method} ${p}` });
   };
   return calls;
@@ -287,3 +328,20 @@ test('AM-6: the runs can\'t be read: the promise fails (an error is shown, never
   fakeGitHub({ runsStatus: 500 });
   await assert.rejects(minutesUsed(gh(), { today: TODAY, storage: memory() }));
 }));
+
+test('R-1: jobs are listed with filter=all: a re-run\'s earlier failed attempt was billed and counts', () => withFetch(async () => {
+  const runs = [{ id: 701, run_attempt: 2, status: 'completed', jobs: [
+    named('Gates (tidy-tasks)', 61, { id: 71, run_attempt: 1, conclusion: 'failure', runner_name: 'GitHub Actions 1' }),
+    named('Gates (tidy-tasks)', 150, { id: 72, run_attempt: 2, runner_name: 'GitHub Actions 2' })] }];
+  const calls = fakeGitHub({ runs });
+  const u = await minutesUsed(gh(), { today: TODAY, storage: memory() });
+  assert.equal(jobCalls(calls, 701)[0]?.query.filter, 'all');
+  assert.equal(u.used, 5, 'attempt 1 (2) + attempt 2 (3)');
+  assert.deepEqual(u.byApp, { 'tidy-tasks': 5 });
+}));
+
+test('R-4: the runs source line says it counts this repository\'s runs (the included minutes are account-wide)', () => {
+  const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  assert.match(app, /this repository(’|\\?')s runs/);
+  assert.doesNotMatch(app, /Counted from this month(’|\\?')s runs/);
+});
