@@ -2483,6 +2483,77 @@ await step('QQ-R2-4: a question the team went ahead on by assumption is open, ma
   }
 });
 
+// ---------- The live plan on its own branch (PB-1..PB-6, CEO decision 2027-01-02) ----------
+// The project manager refreshes company/plan.json on factory-plan (a branch of its own, no history in common with main);
+// main keeps a baseline copy. Invented plans; whatever main held is put back afterwards.
+const PB_PATH = 'company/plan.json';
+const pbPlan = (as_of, assumption, extra = {}) => JSON.stringify({ as_of, ...extra, budget: { included_minutes: 3000, target_minutes: 2700, monthly_usd_limit: 4 },
+  assumptions: [assumption],
+  apps: [{ slug: 'tidy-tasks', name: 'Tidy Tasks', scenario: 'fast',
+    milestones: [{ gate: 'G3', scenario: 'fast', date: '2027-02-10', earliest: '2027-02-03', latest: '2027-02-17' }],
+    tasks: [{ id: 'tt-build', label: 'Build', kind: 'build', start: '2027-01-04', end: '2027-02-10', depends_on: [], minutes: 100 }] }],
+  minutes_by_month: [{ month: '2027-01', scenario: 'fast', events: [], total: 100 }] }, null, 2);
+const PB_LIVE = 'Live plan, refreshed on Mondays.', PB_BASE = 'Baseline copy on main.';
+const pbMainBefore = filesAt('main').has(PB_PATH) ? textAt('main', PB_PATH) : null;
+const setLivePlan = text => (text === null ? refs.delete('factory-plan')
+  : refs.set('factory-plan', putCommit(putTree(new Map([[PB_PATH, putBlob(text)]])), [], 'chore(plan): weekly refresh')));
+async function planPage() {
+  const p = await newPage({ viewport: { width: 1280, height: 900 } });
+  await p.goto(URL0);
+  await p.evaluate(() => localStorage.setItem('factory-control:config', JSON.stringify({ owner: 'o', repo: 'Factory', token: 'github_pat_TEST', login: 'ceo' })));
+  await p.goto(URL0 + '#plan'); await p.reload();
+  await synced(p);
+  await p.getByRole('heading', { name: 'Plan', level: 1 }).waitFor();
+  return p;
+}
+const planIntro = p => p.locator('.plan > p.lead').first();
+
+await step('PB-1 / PB-6: the Plan shows the live copy from factory-plan, "Updated <date> by the project manager"', async () => {
+  branchFrom('main', 'main', { [PB_PATH]: pbPlan('2026-12-31', PB_BASE) }, 'baseline plan');
+  setLivePlan(pbPlan('2027-01-01', PB_LIVE, { updated: '2027-01-02' }));
+  const before = commitsSoFar();
+  const p = await planPage();
+  try {
+    await p.getByText(PB_LIVE).first().waitFor({ timeout: 15000 });
+    assert.equal(await p.getByText(PB_BASE).count(), 0, 'not main\'s baseline');
+    await planIntro(p).getByText(/Updated 2 Jan 2027 by the project manager/).waitFor();
+    assert.equal(commitsSoFar(), before, 'reading the plan writes nothing');
+  } finally { await p.context().close(); }
+});
+
+await step('PB-6: without "updated", the intro uses the plan\'s as_of', async () => {
+  setLivePlan(pbPlan('2027-01-01', PB_LIVE));
+  const p = await planPage();
+  try {
+    await planIntro(p).getByText(/Updated 1 Jan 2027 by the project manager/).waitFor({ timeout: 15000 });
+  } finally { await p.context().close(); }
+});
+
+await step('PB-2: no factory-plan branch: main\'s baseline copy', async () => {
+  setLivePlan(null);
+  const p = await planPage();
+  try {
+    await p.getByText(PB_BASE).first().waitFor({ timeout: 15000 });
+    await planIntro(p).getByText(/Updated 31 Dec 2026 by the project manager/).waitFor();
+  } finally { await p.context().close(); }
+});
+
+await step('PB-4: a live copy that can\'t be read is the problem shown; main\'s baseline is not shown instead', async () => {
+  setLivePlan('{ "as_of": "2027-01-02", "apps": [');
+  const p = await planPage();
+  try {
+    const alert = p.getByRole('alert').filter({ hasText: 'The plan could not be read' });
+    await alert.waitFor({ timeout: 15000 });
+    assert.equal(await p.getByText(PB_BASE).count(), 0, 'no fallback to main\'s copy');
+    const href = await alert.getByRole('link', { name: 'Open the file on GitHub' }).getAttribute('href');
+    assert.equal(href, `https://github.com/o/Factory/blob/factory-plan/${PB_PATH}`, 'the link opens the copy that failed');
+  } finally {
+    await p.context().close();
+    setLivePlan(null);
+    branchFrom('main', 'main', { [PB_PATH]: pbMainBefore }, 'plan back');
+  }
+});
+
 await step('TH-2-13 / ACC-5-3 / PL-2: from 900px all eleven sections show in one row, with no More', async () => {
   const wide = await newPage({ viewport: { width: 900, height: 800 } });
   try {
