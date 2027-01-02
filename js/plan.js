@@ -185,3 +185,25 @@ export function nextDrop(plan, today) {
   }
   return null;
 }
+
+// ---------- reading the plan ----------
+// The live plan is on the Factory repo's own branch factory-plan (no history in common with main, no pull request, no
+// CI run), which the project manager refreshes; main keeps a baseline copy (CEO decision 2027-01-02).
+export const PLAN_PATH = 'company/plan.json';
+export const PLAN_BRANCH = 'factory-plan';
+
+// { plan, source } | { problem, source } | { missing: true }. Only a 404 on factory-plan (no branch, or no plan on it)
+// falls back to main; any other error is raised, and a live copy that can't be read is the problem, not main's copy.
+export async function readPlan(gh) {
+  let file, source = PLAN_BRANCH;
+  try { file = await gh.file(PLAN_PATH, PLAN_BRANCH); }
+  catch (e) {
+    if (e?.status !== 404) throw e;
+    source = 'main';
+    try { file = await gh.file(PLAN_PATH, 'main'); } catch (e2) { if (e2?.status === 404) return { missing: true }; throw e2; }
+  }
+  try { return { plan: parsePlan(file.text), source }; } catch (e) { return { problem: e.message, source }; }
+}
+
+// The day the plan was last refreshed: updated (a date, or a time whose first 10 characters are one), else as_of.
+export const planUpdated = plan => (isDate(String(plan.updated || '').slice(0, 10)) ? String(plan.updated).slice(0, 10) : plan.as_of);

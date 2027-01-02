@@ -107,6 +107,8 @@ subscription, so it costs nothing extra.
 4. **Create a token**: GitHub → Settings → Developer settings → *Fine-grained tokens* → Generate.
    - Repository access: *Only select repositories* → Factory.
    - Permissions: **Contents**, **Issues** and **Pull requests** set to *Read and write*; **Actions** set to *Read*.
+   - Optional, for GitHub's exact Actions minutes on the Plan screen: under *Account permissions*, **Plan** set to *Read*.
+     Without it the app counts the minutes from the runs (each job rounded up to a minute, as GitHub bills).
    - Set an expiry date, then paste the token in the app's Settings and press *Save and test*.
 5. **Connect Claude**:
    - On your computer, install Claude Code and run `claude setup-token`.
