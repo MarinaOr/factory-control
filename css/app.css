@@ -484,6 +484,17 @@ a.dlbutton{display:inline-flex;align-items:center;min-height:44px;padding:0 16px
 .minbar.near{background:var(--warn)}
 .minbar.over{background:var(--bad)}
 .minval{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);font-size:11px;color:var(--ink);white-space:nowrap;font-variant-numeric:tabular-nums}
+/* AM-3: the minutes used, beside each month's estimate */
+.minbars{gap:3px}
+.mincol.both{flex-basis:52px}
+.minbar.used,.swatch.minbar.used{background:var(--out)}
+.mincol.both .minbar{width:22px}
+.usedbox{display:grid;gap:6px;margin:12px 0 4px;padding:12px 14px;border-left:4px solid var(--out);border-radius:0 var(--r) var(--r) 0;background:var(--soft)}
+.usedbox p{margin:0}
+.usedline b{font-variant-numeric:tabular-nums}
+.usedline .pill{margin-left:4px}
+.usedapps h3{margin:6px 0 4px;font-size:14px}
+.usedapps table{max-width:420px}
 .minlabel{position:absolute;bottom:-22px;font-size:12px;color:var(--mute);white-space:nowrap}
 .minmonths{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr))}
 .evtable table.kpitable{font-size:14px}
