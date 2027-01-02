@@ -14,7 +14,7 @@ import { parseLedger, parseSubscriptions, currentPlans, planChanges, parseTaxRul
 import { BUILT_IN_MODES, applyMode, currentMode as modeOfOrg, modeImpact } from './modes.js';
 import { renderMarkdown, summaryOf, parseStory, groupDocs, docTitle, docHref, linkFor } from './markdown.js';
 import { productTasks, departmentParts, videoTasks, isWritten, outputState, CEO, CHIEF } from './progress.js';
-import { parsePlan, scenarios, ganttRows, monthTotals, milestoneTable, nextMilestone, dropList, nextDrop, budgetOf, extraUsd, dayNumber, dateOfDay, PRICE_PER_MINUTE } from './plan.js';
+import { readPlan, planUpdated, PLAN_PATH, scenarios, ganttRows, monthTotals, milestoneTable, nextMilestone, dropList, nextDrop, budgetOf, extraUsd, dayNumber, dateOfDay, PRICE_PER_MINUTE } from './plan.js';
 import { parseRuns, changesFrom, storyKpis, parseResources, summarise, formatCount, formatMinutes, formatHours, formatPercent, formatCost, kindName } from './kpi.js';
 
 // ---------- small helpers ----------
@@ -2865,8 +2865,8 @@ function moneyCard() {
 }
 
 // ---------- Plan: when the apps will be ready, and where the Actions minutes go ----------
-// company/plan.json on main, written by the project manager. Read once per load of the company, like the accounts.
-const PLAN_PATH = 'company/plan.json';
+// company/plan.json on factory-plan (else main's baseline), written by the project manager. Read once per load of the
+// company, like the accounts.
 const GATE_NAME = { preview: 'First preview', G3: 'G3', alpha: 'Internal alpha', G4: 'G4', G5: 'G5' };
 const SCENARIO_NAME = { fast: 'Fast track', current: 'Current process' };
 const KIND_NAME = { build: 'Build', harden: 'Harden', gate: 'Gate', alpha: 'Alpha', testing: 'Testing', launch: 'Launch', preview: 'Early version', done: 'Done' };
@@ -2874,11 +2874,6 @@ const scenarioName = s => SCENARIO_NAME[s] || s;
 const minutesText = n => `${Math.round(n).toLocaleString('en-US')} min`;
 const usdText = n => `$${n.toFixed(2)}`;
 
-async function readPlan(gh) {
-  let file;
-  try { file = await gh.file(PLAN_PATH); } catch (e) { if (e.status === 404) return { missing: true }; throw e; }
-  try { return { plan: parsePlan(file.text) }; } catch (e) { return { problem: e.message }; }
-}
 function loadPlan() {
   const d = state.data;
   if (state.plan?.data === d) return state.plan.promise;
@@ -3036,12 +3031,12 @@ function listSection(title, items, empty) {
     list.length ? el('ul', { class: 'planlist' }, list.map(x => el('li', {}, x))) : el('p', { class: 'muted' }, empty));
 }
 
-const PLAN_REQUEST = 'Project manager: please write company/plan.json (the Plan screen in Factory Control): when each app reaches G3, ' +
+const PLAN_REQUEST = 'Project manager: please write company/plan.json on the factory-plan branch (the Plan screen in Factory Control): when each app reaches G3, ' +
   'the internal alpha, G4 and G5, for the fast track and the current process, estimated from the delivery pace so far, and where GitHub Actions ' +
   'minutes will be used each month and about how many (3,000 included a month, target 2,700, at most $4 a month).';
-async function askForPlan(button, problem) {
+async function askForPlan(button, problem, source = 'main') {
   const issue = await sendCommand(problem ? '[factory] Fix the plan in company/plan.json' : '[factory] Plan: estimate when the apps will be ready',
-    problem ? `Project manager: company/plan.json could not be read by Factory Control: ${problem} Please fix it.` : PLAN_REQUEST, button);
+    problem ? `Project manager: company/plan.json on the ${source} branch could not be read by Factory Control: ${problem} Please fix it.` : PLAN_REQUEST, button);
   if (issue) location.hash = `#thread-${issue.number}`;
 }
 
@@ -3060,13 +3055,13 @@ function viewPlan(params) {
     }
     if (v.problem) {
       body.replaceChildren(el('div', { class: 'card blocks', role: 'alert' }, el('h3', {}, 'The plan could not be read'), el('p', {}, v.problem),
-        el('div', { class: 'row' }, el('a', { href: ghBlob('main', PLAN_PATH), target: '_blank', rel: 'noopener' }, 'Open the file on GitHub'),
-          el('button', { class: 'ghost small', type: 'button', onclick: e => askForPlan(e.currentTarget, v.problem) }, 'Ask the project manager to fix it'))));
+        el('div', { class: 'row' }, el('a', { href: ghBlob(v.source || 'main', PLAN_PATH), target: '_blank', rel: 'noopener' }, 'Open the file on GitHub'),
+          el('button', { class: 'ghost small', type: 'button', onclick: e => askForPlan(e.currentTarget, v.problem, v.source) }, 'Ask the project manager to fix it'))));
       return;
     }
     const plan = v.plan, all = scenarios(plan);
     let scenario = all.includes(params.get('scenario')) ? params.get('scenario') : all[0];
-    intro.textContent = `Estimated ${dayText(plan.as_of)} by the project manager, from the delivery pace so far.`;
+    intro.textContent = `Updated ${dayText(planUpdated(plan))} by the project manager, from the delivery pace so far.`;
     const drawScenario = () => {
       for (const b of switcher.children) b.setAttribute('aria-pressed', String(b.dataset.scenario === scenario));
       body.replaceChildren(
